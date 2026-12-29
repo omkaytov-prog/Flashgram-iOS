@@ -1,0 +1,49 @@
+diff --git a/submodules/TabBarUI/Sources/TabBarController.swift b/submodules/TabBarUI/Sources/TabBarController.swift
+index ff6ddbf..56254a2 100644
+--- a/submodules/TabBarUI/Sources/TabBarController.swift
++++ b/submodules/TabBarUI/Sources/TabBarController.swift
+@@ -243,6 +243,10 @@ open class TabBarControllerImpl: ViewController, TabBarController {
+     
+     private var debugTapCounter: (Double, Int) = (0.0, 0)
+     
++    // Flashgram: three quick taps on the same tab call this with that tab's controller.
++    public var flashgramTripleTapAction: ((ViewController) -> Void)?
++    private var flashgramTapCounter: (timestamp: Double, count: Int, index: Int) = (0.0, 0, -1)
++    
+     public func frameForControllerTab(controller: ViewController) -> CGRect? {
+         if let index = self.controllers.firstIndex(of: controller) {
+             return self.tabBarControllerNode.frameForControllerTab(at: index)
+@@ -292,6 +296,15 @@ open class TabBarControllerImpl: ViewController, TabBarController {
+                     strongSelf.debugTapCounter.1 += 1
+                 }
+                 
++                if strongSelf.flashgramTapCounter.index != index || strongSelf.flashgramTapCounter.timestamp < timestamp - 0.4 {
++                    strongSelf.flashgramTapCounter = (timestamp, 1, index)
++                } else {
++                    strongSelf.flashgramTapCounter = (timestamp, strongSelf.flashgramTapCounter.count + 1, index)
++                }
++                if strongSelf.flashgramTapCounter.count == 3 {
++                    strongSelf.flashgramTripleTapAction?(strongSelf.controllers[index])
++                }
++                
+                 if strongSelf.debugTapCounter.1 >= 10 {
+                     strongSelf.debugTapCounter.1 = 0
+                     
+diff --git a/submodules/TelegramUI/Sources/TelegramRootController.swift b/submodules/TelegramUI/Sources/TelegramRootController.swift
+index 66e74ff..d3faab1 100644
+--- a/submodules/TelegramUI/Sources/TelegramRootController.swift
++++ b/submodules/TelegramUI/Sources/TelegramRootController.swift
+@@ -206,6 +206,13 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+     public func addRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
+         let tabBarController = TabBarControllerImpl(theme: self.presentationData.theme, strings: self.presentationData.strings)
+         tabBarController.navigationPresentation = .master
++        // Flashgram: three quick taps on the Chats tab open the Flashgram menu.
++        tabBarController.flashgramTripleTapAction = { [weak self] controller in
++            guard let self, let chatListController = self.chatListController, controller === chatListController else {
++                return
++            }
++            self.pushViewController(flashgramSettingsController(context: self.context))
++        }
+         // The server's killswitch for swipes between tabs: any value turns them off, from the next swipe on.
+         tabBarController.swipesBetweenTabsDisabled = { [weak self] in
+             guard let self else {

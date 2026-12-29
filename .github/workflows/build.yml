@@ -1,33 +1,59 @@
 name: Build Flashgram IPA
 
-# Builds an unsigned Flashgram IPA from the official Telegram-iOS source
-# (version from branding/branding.json) with our branding applied.
+# Builds Flashgram from the official Telegram-iOS source (version in branding/branding.json)
+# with our branding and patches. Two jobs run side by side:
+#   device    - unsigned IPA for iPhone (sign it with Sideloadly)
+#   simulator - build for the iOS Simulator, launch it and take screenshots (a smoke test, test keys)
 # Run it by hand: Actions -> Build Flashgram IPA -> Run workflow.
 
 on:
   workflow_dispatch:
     inputs:
       test_keys:
-        description: 'Compile check with test keys (the IPA will not log in)'
+        description: 'Use test keys for the iPhone IPA (it will not log in). Leave off for the real IPA.'
         type: boolean
         default: false
+      device:
+        description: 'Build the iPhone IPA'
+        type: boolean
+        default: true
+      simulator:
+        description: 'Build for the simulator and test the launch'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
   build:
+    name: ${{ matrix.target }}
     runs-on: xcode-27
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [device, simulator]
 
     steps:
+      - name: Skip if not requested
+        id: want
+        env:
+          TARGET: ${{ matrix.target }}
+          WANT_DEVICE: ${{ inputs.device }}
+          WANT_SIMULATOR: ${{ inputs.simulator }}
+        run: |
+          if [ "$TARGET" = "device" ]; then W="$WANT_DEVICE"; else W="$WANT_SIMULATOR"; fi
+          echo "run=$W" >> "$GITHUB_OUTPUT"
+
       - name: Check out Flashgram files
+        if: steps.want.outputs.run == 'true'
         uses: actions/checkout@v4
         with:
           path: flashgram
 
       - name: Check secrets
-        if: ${{ !inputs.test_keys }}
+        if: steps.want.outputs.run == 'true' && !inputs.test_keys && matrix.target == 'device'
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -37,46 +63,38 @@ jobs:
             exit 1
           fi
 
-      - name: Free disk space
-        run: |
-          df -h /
-          # Simulators and other Xcode versions are not needed for a device build.
-          xcrun simctl delete all || true
-          sudo rm -rf ~/Library/Developer/CoreSimulator/Caches || true
-          df -h /
-
       - name: Select Xcode
-        id: xcode
+        if: steps.want.outputs.run == 'true'
         run: |
-          WANTED=$(python3 -c 'import json;print(json.load(open("flashgram/branding/branding.json"))["upstream_ref"])')
-          echo "Upstream ref: $WANTED"
+          df -h /
           ls -d /Applications/Xcode*.app
           PICK=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -n 1)
           if [ -z "$PICK" ]; then echo "::error::No Xcode 27 on this runner"; exit 1; fi
           sudo xcode-select -s "$PICK/Contents/Developer"
           xcodebuild -version
-          echo "ref=$WANTED" >> "$GITHUB_OUTPUT"
 
       - name: Download Telegram-iOS source
-        env:
-          UPSTREAM_REF: ${{ steps.xcode.outputs.ref }}
+        if: steps.want.outputs.run == 'true'
         run: |
           UPSTREAM=$(python3 -c 'import json;print(json.load(open("flashgram/branding/branding.json"))["upstream_repo"])')
+          REF=$(python3 -c 'import json;print(json.load(open("flashgram/branding/branding.json"))["upstream_ref"])')
           # Source paths end up in the binary, so build from a fixed path like upstream CI does.
           mkdir -p /Users/Shared
-          git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM" /Users/Shared/telegram-ios
+          git clone --depth 1 --branch "$REF" "$UPSTREAM" /Users/Shared/telegram-ios
           cd /Users/Shared/telegram-ios
           git submodule update --init --recursive --jobs 8
           git rev-parse HEAD > "$RUNNER_TEMP/upstream-commit.txt"
           df -h /
 
       - name: Apply Flashgram branding
+        if: steps.want.outputs.run == 'true'
         run: |
           python3 flashgram/scripts/apply_branding.py \
             --src /Users/Shared/telegram-ios \
             --branding flashgram/branding/branding.json
 
       - name: Apply Flashgram feature patches
+        if: steps.want.outputs.run == 'true'
         run: |
           cd /Users/Shared/telegram-ios
           for P in $(ls "$GITHUB_WORKSPACE"/flashgram/patches/*.patch 2>/dev/null | sort); do
@@ -85,10 +103,11 @@ jobs:
           done
 
       - name: Write build configuration
+        if: steps.want.outputs.run == 'true'
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
-          TEST_KEYS: ${{ inputs.test_keys }}
+          TEST_KEYS: ${{ inputs.test_keys || matrix.target == 'simulator' }}
         run: |
           EXTRA=""
           if [ "$TEST_KEYS" = "true" ]; then EXTRA="--test-keys"; fi
@@ -97,9 +116,13 @@ jobs:
             --out "$RUNNER_TEMP/flashgram-configuration.json"
 
       - name: Build
+        if: steps.want.outputs.run == 'true'
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -x
           cd /Users/Shared/telegram-ios
+          if [ "$TARGET" = "device" ]; then CONFIG=release_arm64; else CONFIG=release_sim_arm64; fi
           BUILD_NUMBER=$((100000 + GITHUB_RUN_NUMBER))
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
           python3 -u build-system/Make/Make.py \
@@ -108,21 +131,55 @@ jobs:
             build \
             --configurationPath="$RUNNER_TEMP/flashgram-configuration.json" \
             --codesigningInformationPath=build-system/fake-codesigning \
-            --configuration=release_arm64 \
+            --configuration="$CONFIG" \
             --buildNumber="$BUILD_NUMBER"
 
       - name: Collect IPA
+        if: steps.want.outputs.run == 'true' && matrix.target == 'device'
+        env:
+          TEST_KEYS: ${{ inputs.test_keys }}
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          IPA=$(ls /Users/Shared/telegram-ios/bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa | head -n 1)
-          cp "$IPA" "$RUNNER_TEMP/out/Flashgram-unsigned.ipa"
+          IPA=$(find /Users/Shared/telegram-ios/bazel-out/ -path '*/bin/Telegram/Telegram.ipa' | grep -v sim | head -n 1)
+          NAME=Flashgram-unsigned.ipa
+          if [ "$TEST_KEYS" = "true" ]; then NAME=Flashgram-TEST-KEYS-do-not-install.ipa; fi
+          cp "$IPA" "$RUNNER_TEMP/out/$NAME"
           cp "$RUNNER_TEMP/upstream-commit.txt" "$RUNNER_TEMP/out/"
           cd "$RUNNER_TEMP/out"
-          shasum -a 256 Flashgram-unsigned.ipa | tee Flashgram-unsigned.ipa.sha256
+          shasum -a 256 "$NAME" | tee "$NAME.sha256"
 
-      - name: Upload IPA
+      - name: Launch in the simulator
+        if: steps.want.outputs.run == 'true' && matrix.target == 'simulator'
+        run: |
+          set -x
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/sim"
+          IPA=$(find /Users/Shared/telegram-ios/bazel-out/ -path '*sim*' -path '*/bin/Telegram/Telegram.ipa' | head -n 1)
+          cd "$RUNNER_TEMP/sim" && unzip -q "$IPA"
+          APP=$(ls -d "$RUNNER_TEMP"/sim/Payload/*.app | head -n 1)
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist" | tee "$RUNNER_TEMP/out/display-name.txt"
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next(x["udid"] for r,l in d.items() if "iOS" in r for x in l if "iPhone" in x["name"]))')
+          xcrun simctl boot "$DEVICE"
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcrun simctl install "$DEVICE" "$APP"
+          xcrun simctl launch "$DEVICE" "$BUNDLE_ID"
+          sleep 25
+          xcrun simctl io "$DEVICE" screenshot "$RUNNER_TEMP/out/simulator-start.png"
+          sleep 20
+          xcrun simctl io "$DEVICE" screenshot "$RUNNER_TEMP/out/simulator-after-45s.png"
+          if xcrun simctl spawn "$DEVICE" launchctl list | grep -q "$BUNDLE_ID"; then
+            echo "App is still running after 45 seconds" | tee "$RUNNER_TEMP/out/launch-result.txt"
+          else
+            echo "::error::App is not running 45 seconds after launch (crashed?)" | tee "$RUNNER_TEMP/out/launch-result.txt"
+            find ~/Library/Logs/DiagnosticReports -name '*Telegram*' -exec cp {} "$RUNNER_TEMP/out/" \; || true
+            exit 1
+          fi
+
+      - name: Upload results
+        if: always() && steps.want.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.test_keys && 'Flashgram-TEST-KEYS-do-not-install' || 'Flashgram-unsigned' }}
+          name: Flashgram-${{ matrix.target }}${{ inputs.test_keys && '-TEST-KEYS' || '' }}
           path: ${{ runner.temp }}/out/
           retention-days: 7
+          if-no-files-found: warn
