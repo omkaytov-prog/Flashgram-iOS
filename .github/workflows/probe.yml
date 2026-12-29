@@ -12,10 +12,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-latest]
+        os: [macos-26, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - run: |
-          sw_vers
-          ls -d /Applications/Xcode*.app
+          sw_vers || uname -a
+          ls -d /Applications/Xcode*.app || true
           df -h /
