@@ -1,0 +1,21 @@
+name: Runner check
+
+# Lists the Xcode versions on standard macOS runners, to pick a build machine.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: |
+          sw_vers
+          ls -d /Applications/Xcode*.app
+          df -h /
