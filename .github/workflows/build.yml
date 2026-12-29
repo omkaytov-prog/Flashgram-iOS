@@ -181,5 +181,6 @@ jobs:
         with:
           name: Flashgram-${{ matrix.target }}${{ inputs.test_keys && '-TEST-KEYS' || '' }}
           path: ${{ runner.temp }}/out/
-          retention-days: 7
+          # 1 day: the IPA contains the API keys and this repository is public.
+          retention-days: 1
           if-no-files-found: warn
