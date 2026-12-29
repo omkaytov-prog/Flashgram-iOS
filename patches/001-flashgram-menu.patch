@@ -1,0 +1,132 @@
+diff --git a/submodules/ChatListUI/Sources/ChatListController.swift b/submodules/ChatListUI/Sources/ChatListController.swift
+index 044aa75..dc45335 100644
+--- a/submodules/ChatListUI/Sources/ChatListController.swift
++++ b/submodules/ChatListUI/Sources/ChatListController.swift
+@@ -6717,6 +6717,17 @@ public func presentChatListTabBarMenu(
+         })
+         
+         var items: [ContextMenuItem] = []
++        // Flashgram: entry point to the Flashgram settings screen.
++        items.append(.action(ContextMenuActionItem(text: "Flashgram", icon: { theme in
++            return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Settings"), color: theme.contextMenu.primaryColor)
++        }, action: { c, _ in
++            c?.dismiss(completion: {
++                if let navigationController = context.sharedContext.mainWindow?.viewController as? NavigationController {
++                    navigationController.pushViewController(flashgramSettingsController(context: context))
++                }
++            })
++        })))
++        items.append(.separator)
+         items.append(.action(ContextMenuActionItem(text: hasFolders ? presentationData.strings.ChatList_EditFolders : presentationData.strings.ChatList_AddFolder, icon: { theme in
+             return generateTintedImage(image: UIImage(bundleImageName: hasFolders ? "Chat/Context Menu/EditFolder" : "Chat/Context Menu/Add"), color: theme.contextMenu.primaryColor)
+         }, action: { c, f in
+diff --git a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+new file mode 100644
+index 0000000..bc9d711
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+@@ -0,0 +1,104 @@
++import Foundation
++import UIKit
++import Display
++import SwiftSignalKit
++import TelegramPresentationData
++import ItemListUI
++import AccountContext
++
++// Flashgram: settings screen, opened from the Chats tab long-press menu.
++
++private let flashgramSourceUrl = "https://github.com/omkaytov-prog/Flashgram-iOS"
++
++private final class FlashgramSettingsControllerArguments {
++    let openSource: () -> Void
++    
++    init(openSource: @escaping () -> Void) {
++        self.openSource = openSource
++    }
++}
++
++private enum FlashgramSettingsSection: Int32 {
++    case about
++    case source
++}
++
++private enum FlashgramSettingsEntry: ItemListNodeEntry {
++    case aboutHeader
++    case aboutText(String)
++    case sourceAction
++    case sourceFooter
++    
++    var section: ItemListSectionId {
++        switch self {
++        case .aboutHeader, .aboutText:
++            return FlashgramSettingsSection.about.rawValue
++        case .sourceAction, .sourceFooter:
++            return FlashgramSettingsSection.source.rawValue
++        }
++    }
++    
++    var stableId: Int32 {
++        switch self {
++        case .aboutHeader:
++            return 0
++        case .aboutText:
++            return 1
++        case .sourceAction:
++            return 2
++        case .sourceFooter:
++            return 3
++        }
++    }
++    
++    static func <(lhs: FlashgramSettingsEntry, rhs: FlashgramSettingsEntry) -> Bool {
++        return lhs.stableId < rhs.stableId
++    }
++    
++    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
++        let arguments = arguments as! FlashgramSettingsControllerArguments
++        switch self {
++        case .aboutHeader:
++            return ItemListSectionHeaderItem(presentationData: presentationData, text: "FLASHGRAM", sectionId: self.section)
++        case let .aboutText(text):
++            return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)
++        case .sourceAction:
++            return ItemListActionItem(presentationData: presentationData, title: "Исходный код", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
++                arguments.openSource()
++            })
++        case .sourceFooter:
++            return ItemListTextItem(presentationData: presentationData, text: .plain("Flashgram распространяется по лицензии GNU GPL v2. Исходный код каждой версии открыт."), sectionId: self.section)
++        }
++    }
++}
++
++private func flashgramVersionString() -> String {
++    let infoDictionary = Bundle.main.infoDictionary
++    let version = (infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
++    let build = (infoDictionary?["CFBundleVersion"] as? String) ?? "?"
++    return "\(version) (\(build))"
++}
++
++public func flashgramSettingsController(context: AccountContext) -> ViewController {
++    let arguments = FlashgramSettingsControllerArguments(openSource: {
++        context.sharedContext.applicationBindings.openUrl(flashgramSourceUrl)
++    })
++    
++    let aboutText = "Версия \(flashgramVersionString()). Неофициальный клиент на основе открытого кода Telegram for iOS, работает через Telegram API."
++    
++    let signal = context.sharedContext.presentationData
++    |> deliverOnMainQueue
++    |> map { presentationData -> (ItemListControllerState, (ItemListNodeState, Any)) in
++        let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text("Flashgram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
++        let entries: [FlashgramSettingsEntry] = [
++            .aboutHeader,
++            .aboutText(aboutText),
++            .sourceAction,
++            .sourceFooter
++        ]
++        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, animateChanges: false)
++        return (controllerState, (listState, arguments))
++    }
++    
++    return ItemListController(context: context, state: signal)
++}
