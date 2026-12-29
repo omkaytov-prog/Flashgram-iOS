@@ -1,0 +1,5 @@
+*.ipa
+*.mobileprovision
+*.p12
+configuration*.json
+.DS_Store

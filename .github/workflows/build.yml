@@ -1,0 +1,128 @@
+name: Build Flashgram IPA
+
+# Builds an unsigned Flashgram IPA from the official Telegram-iOS source
+# (version from branding/branding.json) with our branding applied.
+# Run it by hand: Actions -> Build Flashgram IPA -> Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_keys:
+        description: 'Compile check with test keys (the IPA will not log in)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out Flashgram files
+        uses: actions/checkout@v4
+        with:
+          path: flashgram
+
+      - name: Check secrets
+        if: ${{ !inputs.test_keys }}
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -z "$TG_API_ID" ] || [ -z "$TG_API_HASH" ]; then
+            echo "::error::Add TG_API_ID and TG_API_HASH in Settings -> Secrets and variables -> Actions"
+            exit 1
+          fi
+
+      - name: Free disk space
+        run: |
+          df -h /
+          # Simulators and other Xcode versions are not needed for a device build.
+          xcrun simctl delete all || true
+          sudo rm -rf ~/Library/Developer/CoreSimulator/Caches || true
+          df -h /
+
+      - name: Select Xcode
+        id: xcode
+        run: |
+          WANTED=$(python3 -c 'import json;print(json.load(open("flashgram/branding/branding.json"))["upstream_ref"])')
+          echo "Upstream ref: $WANTED"
+          ls -d /Applications/Xcode*.app
+          PICK=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -n 1)
+          if [ -z "$PICK" ]; then echo "::error::No Xcode 27 on this runner"; exit 1; fi
+          sudo xcode-select -s "$PICK/Contents/Developer"
+          xcodebuild -version
+          echo "ref=$WANTED" >> "$GITHUB_OUTPUT"
+
+      - name: Download Telegram-iOS source
+        env:
+          UPSTREAM_REF: ${{ steps.xcode.outputs.ref }}
+        run: |
+          UPSTREAM=$(python3 -c 'import json;print(json.load(open("flashgram/branding/branding.json"))["upstream_repo"])')
+          # Source paths end up in the binary, so build from a fixed path like upstream CI does.
+          mkdir -p /Users/Shared
+          git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM" /Users/Shared/telegram-ios
+          cd /Users/Shared/telegram-ios
+          git submodule update --init --recursive --jobs 8
+          git rev-parse HEAD > "$RUNNER_TEMP/upstream-commit.txt"
+          df -h /
+
+      - name: Apply Flashgram branding
+        run: |
+          python3 flashgram/scripts/apply_branding.py \
+            --src /Users/Shared/telegram-ios \
+            --branding flashgram/branding/branding.json
+
+      - name: Apply Flashgram feature patches
+        run: |
+          cd /Users/Shared/telegram-ios
+          for P in $(ls "$GITHUB_WORKSPACE"/flashgram/patches/*.patch 2>/dev/null | sort); do
+            echo "Applying $(basename "$P")"
+            git apply --whitespace=nowarn "$P" || { echo "::error::Patch failed: $(basename "$P")"; exit 1; }
+          done
+
+      - name: Write build configuration
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TEST_KEYS: ${{ inputs.test_keys }}
+        run: |
+          EXTRA=""
+          if [ "$TEST_KEYS" = "true" ]; then EXTRA="--test-keys"; fi
+          python3 flashgram/scripts/make_config.py $EXTRA \
+            --src /Users/Shared/telegram-ios \
+            --out "$RUNNER_TEMP/flashgram-configuration.json"
+
+      - name: Build
+        run: |
+          set -x
+          cd /Users/Shared/telegram-ios
+          BUILD_NUMBER=$((100000 + GITHUB_RUN_NUMBER))
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          python3 -u build-system/Make/Make.py \
+            --overrideXcodeVersion \
+            --bazelUserRoot="/private/var/tmp/_bazel_flashgram" \
+            build \
+            --configurationPath="$RUNNER_TEMP/flashgram-configuration.json" \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER"
+
+      - name: Collect IPA
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          IPA=$(ls /Users/Shared/telegram-ios/bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa | head -n 1)
+          cp "$IPA" "$RUNNER_TEMP/out/Flashgram-unsigned.ipa"
+          cp "$RUNNER_TEMP/upstream-commit.txt" "$RUNNER_TEMP/out/"
+          cd "$RUNNER_TEMP/out"
+          shasum -a 256 Flashgram-unsigned.ipa | tee Flashgram-unsigned.ipa.sha256
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.test_keys && 'Flashgram-TEST-KEYS-do-not-install' || 'Flashgram-unsigned' }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
