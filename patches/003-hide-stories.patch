@@ -1,0 +1,28 @@
+diff --git a/submodules/ChatListUI/Sources/ChatListController.swift b/submodules/ChatListUI/Sources/ChatListController.swift
+index dc45335..744d1ee 100644
+--- a/submodules/ChatListUI/Sources/ChatListController.swift
++++ b/submodules/ChatListUI/Sources/ChatListController.swift
+@@ -2059,6 +2059,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+                 self.storiesReady.set(.single(true))
+             } else {
+                 self.storySubscriptionsDisposable = (self.context.engine.messages.storySubscriptions(isHidden: self.location == .chatList(groupId: .archive))
++                |> map(flashgramFilterStorySubscriptions)
+                 |> deliverOnMainQueue).startStrict(next: { [weak self] rawStorySubscriptions in
+                     guard let self else {
+                         return
+diff --git a/submodules/ChatListUI/Sources/FlashgramStories.swift b/submodules/ChatListUI/Sources/FlashgramStories.swift
+new file mode 100644
+index 0000000..b1fb006
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/FlashgramStories.swift
+@@ -0,0 +1,10 @@
++import Foundation
++import TelegramCore
++
++// Flashgram: hides the stories row above the chat list when "Скрыть истории над чатами" is on.
++func flashgramFilterStorySubscriptions(_ subscriptions: EngineStorySubscriptions) -> EngineStorySubscriptions {
++    if !UserDefaults.standard.bool(forKey: FlashgramSettings.hideStoriesKey) {
++        return subscriptions
++    }
++    return EngineStorySubscriptions(accountItem: nil, items: [], hasMoreToken: nil)
++}

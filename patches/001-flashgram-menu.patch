@@ -22,10 +22,10 @@ index 044aa75..dc45335 100644
          }, action: { c, f in
 diff --git a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
 new file mode 100644
-index 0000000..bc9d711
+index 0000000..f9ad919
 --- /dev/null
 +++ b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,183 @@
 +import Foundation
 +import UIKit
 +import Display
@@ -35,23 +35,54 @@ index 0000000..bc9d711
 +import AccountContext
 +
 +// Flashgram: settings screen, opened from the Chats tab long-press menu.
++// Values are stored in UserDefaults; the code that reads them lives in later Flashgram patches.
 +
 +private let flashgramSourceUrl = "https://github.com/omkaytov-prog/Flashgram-iOS"
 +
++public struct FlashgramSettings: Equatable {
++    public static let showSecondsKey = "flashgram.showSeconds"
++    public static let hideStoriesKey = "flashgram.hideStories"
++    
++    public var showSeconds: Bool
++    public var hideStories: Bool
++    
++    public static func load() -> FlashgramSettings {
++        let defaults = UserDefaults.standard
++        return FlashgramSettings(
++            showSeconds: defaults.bool(forKey: FlashgramSettings.showSecondsKey),
++            hideStories: defaults.bool(forKey: FlashgramSettings.hideStoriesKey)
++        )
++    }
++    
++    public func save() {
++        let defaults = UserDefaults.standard
++        defaults.set(self.showSeconds, forKey: FlashgramSettings.showSecondsKey)
++        defaults.set(self.hideStories, forKey: FlashgramSettings.hideStoriesKey)
++    }
++}
++
 +private final class FlashgramSettingsControllerArguments {
++    let updateShowSeconds: (Bool) -> Void
++    let updateHideStories: (Bool) -> Void
 +    let openSource: () -> Void
 +    
-+    init(openSource: @escaping () -> Void) {
++    init(updateShowSeconds: @escaping (Bool) -> Void, updateHideStories: @escaping (Bool) -> Void, openSource: @escaping () -> Void) {
++        self.updateShowSeconds = updateShowSeconds
++        self.updateHideStories = updateHideStories
 +        self.openSource = openSource
 +    }
 +}
 +
 +private enum FlashgramSettingsSection: Int32 {
++    case appearance
 +    case about
-+    case source
 +}
 +
 +private enum FlashgramSettingsEntry: ItemListNodeEntry {
++    case appearanceHeader
++    case showSeconds(Bool)
++    case hideStories(Bool)
++    case appearanceFooter
 +    case aboutHeader
 +    case aboutText(String)
 +    case sourceAction
@@ -59,23 +90,31 @@ index 0000000..bc9d711
 +    
 +    var section: ItemListSectionId {
 +        switch self {
-+        case .aboutHeader, .aboutText:
++        case .appearanceHeader, .showSeconds, .hideStories, .appearanceFooter:
++            return FlashgramSettingsSection.appearance.rawValue
++        case .aboutHeader, .aboutText, .sourceAction, .sourceFooter:
 +            return FlashgramSettingsSection.about.rawValue
-+        case .sourceAction, .sourceFooter:
-+            return FlashgramSettingsSection.source.rawValue
 +        }
 +    }
 +    
 +    var stableId: Int32 {
 +        switch self {
-+        case .aboutHeader:
++        case .appearanceHeader:
 +            return 0
-+        case .aboutText:
++        case .showSeconds:
 +            return 1
-+        case .sourceAction:
++        case .hideStories:
 +            return 2
-+        case .sourceFooter:
++        case .appearanceFooter:
 +            return 3
++        case .aboutHeader:
++            return 4
++        case .aboutText:
++            return 5
++        case .sourceAction:
++            return 6
++        case .sourceFooter:
++            return 7
 +        }
 +    }
 +    
@@ -86,6 +125,18 @@ index 0000000..bc9d711
 +    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
 +        let arguments = arguments as! FlashgramSettingsControllerArguments
 +        switch self {
++        case .appearanceHeader:
++            return ItemListSectionHeaderItem(presentationData: presentationData, text: "ВНЕШНИЙ ВИД", sectionId: self.section)
++        case let .showSeconds(value):
++            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Секунды во времени сообщений", value: value, sectionId: self.section, style: .blocks, updated: { value in
++                arguments.updateShowSeconds(value)
++            })
++        case let .hideStories(value):
++            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Скрыть истории над чатами", value: value, sectionId: self.section, style: .blocks, updated: { value in
++                arguments.updateHideStories(value)
++            })
++        case .appearanceFooter:
++            return ItemListTextItem(presentationData: presentationData, text: .plain("Изменения применяются к новым экранам. Если что-то не обновилось, перезапусти приложение."), sectionId: self.section)
 +        case .aboutHeader:
 +            return ItemListSectionHeaderItem(presentationData: presentationData, text: "FLASHGRAM", sectionId: self.section)
 +        case let .aboutText(text):
@@ -108,23 +159,51 @@ index 0000000..bc9d711
 +}
 +
 +public func flashgramSettingsController(context: AccountContext) -> ViewController {
-+    let arguments = FlashgramSettingsControllerArguments(openSource: {
++    let initialSettings = FlashgramSettings.load()
++    let settingsValue = Atomic<FlashgramSettings>(value: initialSettings)
++    let settingsPromise = ValuePromise<FlashgramSettings>(initialSettings, ignoreRepeated: true)
++    
++    let updateSettings: ((FlashgramSettings) -> FlashgramSettings) -> Void = { f in
++        let updated = settingsValue.modify(f)
++        updated.save()
++        settingsPromise.set(updated)
++    }
++    
++    let arguments = FlashgramSettingsControllerArguments(updateShowSeconds: { value in
++        updateSettings { settings in
++            var settings = settings
++            settings.showSeconds = value
++            return settings
++        }
++    }, updateHideStories: { value in
++        updateSettings { settings in
++            var settings = settings
++            settings.hideStories = value
++            return settings
++        }
++    }, openSource: {
 +        context.sharedContext.applicationBindings.openUrl(flashgramSourceUrl)
 +    })
 +    
 +    let aboutText = "Версия \(flashgramVersionString()). Неофициальный клиент на основе открытого кода Telegram for iOS, работает через Telegram API."
 +    
-+    let signal = context.sharedContext.presentationData
-+    |> deliverOnMainQueue
-+    |> map { presentationData -> (ItemListControllerState, (ItemListNodeState, Any)) in
++    let signal = combineLatest(queue: .mainQueue(),
++        context.sharedContext.presentationData,
++        settingsPromise.get()
++    )
++    |> map { presentationData, settings -> (ItemListControllerState, (ItemListNodeState, Any)) in
 +        let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text("Flashgram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
 +        let entries: [FlashgramSettingsEntry] = [
++            .appearanceHeader,
++            .showSeconds(settings.showSeconds),
++            .hideStories(settings.hideStories),
++            .appearanceFooter,
 +            .aboutHeader,
 +            .aboutText(aboutText),
 +            .sourceAction,
 +            .sourceFooter
 +        ]
-+        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, animateChanges: false)
++        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, animateChanges: true)
 +        return (controllerState, (listState, arguments))
 +    }
 +    
