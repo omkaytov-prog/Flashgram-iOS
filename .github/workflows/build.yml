@@ -28,7 +28,9 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.target }}
-    runs-on: macos-26
+    # Hosted macOS arm64 runners are capacity-constrained for this account and never get
+    # acquired; the Intel image acquires immediately and cross-compiles the arm64 device IPA.
+    runs-on: macos-26-intel
     timeout-minutes: 360
     strategy:
       fail-fast: false
