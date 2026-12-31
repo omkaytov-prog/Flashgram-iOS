@@ -1,0 +1,140 @@
+diff --git a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+index c11b65d4..b051fd4b 100644
+--- a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
++++ b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+@@ -374,8 +374,9 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+                     giftActionDisposable.set((flashgramInsertLocalGift(account: context.account, peerId: peer.id, gift: .generic(gift), text: nil)
+                     |> deliverOnMainQueue).start(next: { _ in
+                         flashgramAppendCollection(FlashgramCollectedGift(price: gift.price, peerTitle: peerTitle, date: Date().timeIntervalSince1970))
++                        flashgramAppendProfileGift(.generic(gift))
+                         collectionCountPromise.set(flashgramLoadCollection().count)
+-                        giftStatusPromise.set("Готово! Локальный подарок добавлен в чат — открой его, чтобы увидеть карточку.")
++                        giftStatusPromise.set("Готово! Локальный подарок добавлен в чат и в твой профиль — открой его, чтобы увидеть карточку.")
+                     }))
+                     selectionController?.dismiss()
+                 }
+@@ -429,8 +430,9 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+                 giftActionDisposable.set((flashgramInsertLocalGift(account: context.account, peerId: context.account.peerId, gift: .unique(unique), text: "Скрафчено из 2 подарков: \(first.price)⭐ + \(second.price)⭐ = \(total)⭐")
+                 |> deliverOnMainQueue).start(next: { _ in
+                     flashgramAppendCollection(FlashgramCollectedGift(price: total, peerTitle: "Craft NFT", date: Date().timeIntervalSince1970))
++                    flashgramAppendProfileGift(.unique(unique))
+                     collectionCountPromise.set(flashgramLoadCollection().count)
+-                    giftStatusPromise.set("Готово! Скрафчен уникальный NFT (\(total)⭐) — открой Избранное и нажми на карточку.")
++                    giftStatusPromise.set("Готово! Скрафчен уникальный NFT (\(total)⭐) — он добавлен в Избранное и в твой профиль.")
+                 }))
+             }
+             let pickSecond: (StarGift.Gift) -> Void = { first in
+@@ -476,6 +478,7 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+         pushControllerImpl?(flashgramCollectionController(context: context))
+     }, clearCollection: {
+         flashgramClearCollection()
++        flashgramClearProfileGifts()
+         collectionCountPromise.set(0)
+     }, openSource: {
+         context.sharedContext.applicationBindings.openUrl(flashgramSourceUrl)
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+index 0159f365..0ab70072 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+@@ -1545,6 +1545,67 @@ public func flashgramMakeLocalUniqueGift(from gift: StarGift.Gift, number: Int32
+     )
+ }
+ 
++// Flashgram: a local-only store of the gifts the user created, kept so the native profile gifts grid can show
++// them on the owner's own profile (see ProfileGiftsContextImpl.pushState). StarGift is Codable, so the real gift —
++// with its sticker file — round-trips through the app's standard defaults. All reads/writes are guarded with try?,
++// so a failure degrades to "no local gifts shown" and never breaks anything.
++private let flashgramProfileGiftsKey = "flashgram.profileGifts"
++
++public func flashgramLoadProfileGifts() -> [StarGift] {
++    guard let data = UserDefaults.standard.data(forKey: flashgramProfileGiftsKey) else {
++        return []
++    }
++    return (try? JSONDecoder().decode([StarGift].self, from: data)) ?? []
++}
++
++public func flashgramAppendProfileGift(_ gift: StarGift) {
++    var list = flashgramLoadProfileGifts()
++    list.insert(gift, at: 0)
++    if list.count > 50 {
++        list = Array(list.prefix(50))
++    }
++    if let data = try? JSONEncoder().encode(list) {
++        UserDefaults.standard.set(data, forKey: flashgramProfileGiftsKey)
++    }
++}
++
++public func flashgramClearProfileGifts() {
++    UserDefaults.standard.removeObject(forKey: flashgramProfileGiftsKey)
++}
++
++// Wrap the stored local gifts as profile-gift entries for the native grid. Presentational only: no reference,
++// not saved on any server, actions on them resolve to no-ops (reference is nil).
++private func flashgramProfileGiftStates() -> [ProfileGiftsContext.State.StarGift] {
++    let now = Int32(Date().timeIntervalSince1970)
++    return flashgramLoadProfileGifts().map { gift in
++        ProfileGiftsContext.State.StarGift(
++            gift: gift,
++            reference: nil,
++            fromPeer: nil,
++            date: now,
++            text: nil,
++            entities: nil,
++            nameHidden: false,
++            savedToProfile: true,
++            pinnedToTop: false,
++            convertStars: nil,
++            canUpgrade: false,
++            canExportDate: nil,
++            upgradeStars: nil,
++            transferStars: nil,
++            canTransferDate: nil,
++            canResaleDate: nil,
++            collectionIds: nil,
++            prepaidUpgradeHash: nil,
++            upgradeSeparate: false,
++            dropOriginalDetailsStars: nil,
++            number: nil,
++            isRefunded: false,
++            canCraftAt: nil
++        )
++    }
++}
++
+ // Flashgram: insert a local-only gift/NFT service message into a chat. The card renders
+ // from a real gift taken from the catalog (cachedStarGifts), so the sticker/animation shows
+ // correctly, but the message exists only on this device (Namespaces.Message.Local) — nothing
+@@ -3128,15 +3189,28 @@ private final class ProfileGiftsContextImpl {
+         
+     private func pushState() {
+         let useMainData = (self.filter == .All && self.sorting == .date) || self.filteredCount == nil
+-        
+-        let effectiveGifts = useMainData ? self.gifts : self.filteredGifts
+-        let effectiveCount = useMainData ? self.count : self.filteredCount
++
++        var mainGifts = self.gifts
++        var effectiveGifts = useMainData ? self.gifts : self.filteredGifts
++        var effectiveCount = useMainData ? self.count : self.filteredCount
+         let effectiveDataState = useMainData ? self.dataState : self.filteredDataState
+-        
++
++        // Flashgram: on the owner's own profile, prepend the local-only gifts to the PUBLISHED snapshot only.
++        // self.gifts (and all pagination/pinning/sync that read it) are left untouched, so nothing server-side
++        // can break; these entries carry no reference, so taps open the native card and other actions no-op.
++        if self.peerId == self.account.peerId, UserDefaults.standard.bool(forKey: "flashgram.localGiftsEnabled") {
++            let localGiftStates = flashgramProfileGiftStates()
++            if !localGiftStates.isEmpty {
++                mainGifts = localGiftStates + mainGifts
++                effectiveGifts = localGiftStates + effectiveGifts
++                effectiveCount = (effectiveCount ?? 0) + Int32(localGiftStates.count)
++            }
++        }
++
+         let state = ProfileGiftsContext.State(
+             filter: self.filter,
+             sorting: self.sorting,
+-            gifts: self.gifts,
++            gifts: mainGifts,
+             filteredGifts: effectiveGifts,
+             count: effectiveCount,
+             dataState: effectiveDataState,
