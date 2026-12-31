@@ -1,0 +1,37 @@
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+index 1a515ef4..aa7211e2 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+@@ -1506,6 +1506,32 @@ extension StarGift {
+     }
+ }
+ 
++// Flashgram: insert a local-only gift/NFT service message into a chat. The card renders
++// from a real gift taken from the catalog (cachedStarGifts), so the sticker/animation shows
++// correctly, but the message exists only on this device (Namespaces.Message.Local) — nothing
++// is bought, paid, or sent to anyone. Visible only to the local user.
++public func flashgramInsertLocalGift(account: Account, peerId: EnginePeer.Id, gift: StarGift, text: String?) -> Signal<MessageId?, NoError> {
++    return account.postbox.transaction { transaction -> MessageId? in
++        guard transaction.getPeer(peerId) != nil else {
++            return nil
++        }
++        let accountPeerId = account.peerId
++        let actionType: TelegramMediaActionType
++        switch gift {
++        case .generic:
++            actionType = .starGift(gift: gift, convertStars: nil, text: text, entities: nil, nameHidden: false, savedToProfile: false, converted: false, upgraded: false, canUpgrade: false, upgradeStars: nil, isRefunded: false, isPrepaidUpgrade: false, upgradeMessageId: nil, peerId: nil, senderId: accountPeerId, savedId: nil, prepaidUpgradeHash: nil, giftMessageId: nil, upgradeSeparate: false, isAuctionAcquired: false, toPeerId: peerId, number: nil)
++        case .unique:
++            actionType = .starGiftUnique(gift: gift, isUpgrade: false, isTransferred: false, savedToProfile: false, canExportDate: nil, transferStars: nil, isRefunded: false, isPrepaidUpgrade: false, peerId: nil, senderId: accountPeerId, savedId: nil, resaleAmount: nil, canTransferDate: nil, canResaleDate: nil, dropOriginalDetailsStars: nil, assigned: false, fromOffer: false, canCraftAt: nil, isCrafted: false, text: text, entities: nil, nameHidden: false)
++        }
++        let media = TelegramMediaAction(action: actionType)
++        let localId = generateEphemeralLocalMessageId(peerId: peerId, transaction: transaction, namespace: Namespaces.Message.Local)
++        let timestamp = Int32(account.network.context.globalTime())
++        let storeMessage = StoreMessage(id: localId, customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: timestamp, flags: [], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: accountPeerId, text: "", attributes: [], media: [media])
++        let _ = transaction.addMessages([storeMessage], location: .Random)
++        return localId
++    }
++}
++
+ func _internal_cachedStarGifts(postbox: Postbox) -> Signal<StarGiftsList?, NoError> {
+     let viewKey: PostboxViewKey = .preferences(keys: Set([PreferencesKeys.starGifts()]))
+     return postbox.combinedView(keys: [viewKey])
