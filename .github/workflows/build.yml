@@ -128,8 +128,17 @@ jobs:
           cd /Users/Shared/telegram-ios
           if [ "$TARGET" = "device" ]; then CONFIG=release_arm64; else CONFIG=release_sim_arm64; fi
           BUILD_NUMBER=$((100000 + GITHUB_RUN_NUMBER))
+          # Provide bazel ourselves. versions.json pins the sha256 of the arm64 bazel, so on an
+          # Intel host locate_bazel downloads the x86_64 binary, sees a different sha, deletes it
+          # and crashes. Passing --bazel skips that integrity-checked download entirely.
+          BAZEL_VER=$(python3 -c 'import json;print(json.load(open("versions.json"))["bazel"].split(":")[0])')
+          curl -fL -o "$RUNNER_TEMP/bazel" "https://github.com/bazelbuild/bazel/releases/download/${BAZEL_VER}/bazel-${BAZEL_VER}-darwin-x86_64"
+          chmod +x "$RUNNER_TEMP/bazel"
+          "$RUNNER_TEMP/bazel" --version || true
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
           python3 -u build-system/Make/Make.py \
+            --bazel="$RUNNER_TEMP/bazel" \
+            --overrideBazelVersion \
             --overrideXcodeVersion \
             --bazelUserRoot="/private/var/tmp/_bazel_flashgram" \
             build \
