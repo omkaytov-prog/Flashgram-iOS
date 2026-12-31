@@ -42,9 +42,23 @@ def setup_keychain(p12_path):
 
 
 def find_identity():
-    output = run(['security', 'find-identity', '-v', KEYCHAIN]).stdout
+    # Not `-v`: that lists only policy-valid identities, which excludes a self-signed cert.
+    output = run(['security', 'find-identity', KEYCHAIN], check=False).stdout
     match = re.search(r'"([^"]+)"', output)
-    return match.group(1) if match else None
+    if match:
+        return match.group(1)
+    # Fallback: read the common name straight off the certificate in the keychain.
+    certs = run(['security', 'find-certificate', '-a', '-p', KEYCHAIN], check=False).stdout
+    if certs.strip():
+        tmp = tempfile.mktemp(suffix='.pem')
+        with open(tmp, 'w') as handle:
+            handle.write(certs)
+        subj = run(['openssl', 'x509', '-in', tmp, '-noout', '-subject'], check=False).stdout
+        os.unlink(tmp)
+        cn = re.search(r'CN ?= ?([^,/\n]+)', subj)
+        if cn:
+            return cn.group(1).strip()
+    return None
 
 
 def refresh_profile(path, identity, iso_expiration):
@@ -80,6 +94,7 @@ def main():
     try:
         identity = find_identity()
         if not identity:
+            print('refresh_profiles: find-identity output:\n' + run(['security', 'find-identity', KEYCHAIN], check=False).stdout, file=sys.stderr)
             print('refresh_profiles: ERROR: no signing identity in keychain', file=sys.stderr)
             sys.exit(1)
         print('refresh_profiles: identity "{}", ExpirationDate -> {}'.format(identity, iso_expiration))
