@@ -119,6 +119,11 @@ jobs:
             --src /Users/Shared/telegram-ios \
             --out "$RUNNER_TEMP/flashgram-configuration.json"
 
+      - name: Refresh fake provisioning profiles
+        if: steps.want.outputs.run == 'true'
+        run: |
+          python3 flashgram/scripts/refresh_profiles.py --src /Users/Shared/telegram-ios
+
       - name: Build
         if: steps.want.outputs.run == 'true'
         env:
