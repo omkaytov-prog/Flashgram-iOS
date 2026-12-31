@@ -1,0 +1,158 @@
+diff --git a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+index b32ea21d..766846c2 100644
+--- a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
++++ b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+@@ -5,6 +5,7 @@ import SwiftSignalKit
+ import TelegramPresentationData
+ import ItemListUI
+ import AccountContext
++import TelegramCore
+ 
+ // Flashgram: settings screen, opened from the Chats tab long-press menu.
+ // Values are stored in UserDefaults; the code that reads them lives in later Flashgram patches.
+@@ -61,14 +62,16 @@ private final class FlashgramSettingsControllerArguments {
+     let updateLocalGiftsEnabled: (Bool) -> Void
+     let cycleLocalStars: () -> Void
+     let cycleLocalGram: () -> Void
++    let createLocalGift: () -> Void
+     let openSource: () -> Void
+ 
+-    init(updateShowSeconds: @escaping (Bool) -> Void, updateHideStories: @escaping (Bool) -> Void, updateLocalGiftsEnabled: @escaping (Bool) -> Void, cycleLocalStars: @escaping () -> Void, cycleLocalGram: @escaping () -> Void, openSource: @escaping () -> Void) {
++    init(updateShowSeconds: @escaping (Bool) -> Void, updateHideStories: @escaping (Bool) -> Void, updateLocalGiftsEnabled: @escaping (Bool) -> Void, cycleLocalStars: @escaping () -> Void, cycleLocalGram: @escaping () -> Void, createLocalGift: @escaping () -> Void, openSource: @escaping () -> Void) {
+         self.updateShowSeconds = updateShowSeconds
+         self.updateHideStories = updateHideStories
+         self.updateLocalGiftsEnabled = updateLocalGiftsEnabled
+         self.cycleLocalStars = cycleLocalStars
+         self.cycleLocalGram = cycleLocalGram
++        self.createLocalGift = createLocalGift
+         self.openSource = openSource
+     }
+ }
+@@ -88,6 +91,8 @@ private enum FlashgramSettingsEntry: ItemListNodeEntry {
+     case localGiftsToggle(Bool)
+     case localStarsAmount(Int)
+     case localGramAmount(Int)
++    case createLocalGift
++    case localGiftStatus(String)
+     case localGiftsFooter
+     case aboutHeader
+     case aboutText(String)
+@@ -98,7 +103,7 @@ private enum FlashgramSettingsEntry: ItemListNodeEntry {
+         switch self {
+         case .appearanceHeader, .showSeconds, .hideStories, .appearanceFooter:
+             return FlashgramSettingsSection.appearance.rawValue
+-        case .localGiftsHeader, .localGiftsToggle, .localStarsAmount, .localGramAmount, .localGiftsFooter:
++        case .localGiftsHeader, .localGiftsToggle, .localStarsAmount, .localGramAmount, .createLocalGift, .localGiftStatus, .localGiftsFooter:
+             return FlashgramSettingsSection.localGifts.rawValue
+         case .aboutHeader, .aboutText, .sourceAction, .sourceFooter:
+             return FlashgramSettingsSection.about.rawValue
+@@ -123,16 +128,20 @@ private enum FlashgramSettingsEntry: ItemListNodeEntry {
+             return 6
+         case .localGramAmount:
+             return 7
+-        case .localGiftsFooter:
++        case .createLocalGift:
+             return 8
+-        case .aboutHeader:
++        case .localGiftStatus:
+             return 9
+-        case .aboutText:
++        case .localGiftsFooter:
+             return 10
+-        case .sourceAction:
++        case .aboutHeader:
+             return 11
+-        case .sourceFooter:
++        case .aboutText:
+             return 12
++        case .sourceAction:
++            return 13
++        case .sourceFooter:
++            return 14
+         }
+     }
+ 
+@@ -169,8 +178,14 @@ private enum FlashgramSettingsEntry: ItemListNodeEntry {
+             return ItemListActionItem(presentationData: presentationData, title: "Баланс GRAM: \(value)", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
+                 arguments.cycleLocalGram()
+             })
++        case .createLocalGift:
++            return ItemListActionItem(presentationData: presentationData, title: "Создать локальный подарок в «Избранном»", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
++                arguments.createLocalGift()
++            })
++        case let .localGiftStatus(text):
++            return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)
+         case .localGiftsFooter:
+-            return ItemListTextItem(presentationData: presentationData, text: .plain("Всё локально: баланс и подарки видны только тебе, ничего не покупается и не отправляется. Отображение баланса в интерфейсе и карточек подарков в чатах добавят следующие патчи Flashgram."), sectionId: self.section)
++            return ItemListTextItem(presentationData: presentationData, text: .plain("Всё локально: баланс и подарки видны только тебе, ничего не покупается и никому не отправляется."), sectionId: self.section)
+         case .aboutHeader:
+             return ItemListSectionHeaderItem(presentationData: presentationData, text: "FLASHGRAM", sectionId: self.section)
+         case let .aboutText(text):
+@@ -196,6 +211,8 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+     let initialSettings = FlashgramSettings.load()
+     let settingsValue = Atomic<FlashgramSettings>(value: initialSettings)
+     let settingsPromise = ValuePromise<FlashgramSettings>(initialSettings, ignoreRepeated: true)
++    let giftStatusPromise = ValuePromise<String>("", ignoreRepeated: false)
++    let giftActionDisposable = MetaDisposable()
+ 
+     let updateSettings: ((FlashgramSettings) -> FlashgramSettings) -> Void = { f in
+         let updated = settingsValue.modify(f)
+@@ -233,6 +250,24 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+             settings.localGram = flashgramNextPreset(flashgramGramPresets, settings.localGram)
+             return settings
+         }
++    }, createLocalGift: {
++        giftStatusPromise.set("Загрузка каталога подарков…")
++        giftActionDisposable.set((context.engine.payments.cachedStarGifts()
++        |> take(1)
++        |> deliverOnMainQueue).start(next: { gifts in
++            guard let gifts = gifts, let gift = gifts.first(where: { item in
++                if case .generic = item {
++                    return true
++                } else {
++                    return false
++                }
++            }) else {
++                giftStatusPromise.set("Каталог подарков ещё не загрузился. Открой раздел подарков в Telegram и попробуй снова.")
++                return
++            }
++            let _ = flashgramInsertLocalGift(account: context.account, peerId: context.account.peerId, gift: gift, text: nil).start()
++            giftStatusPromise.set("Готово! Локальный подарок добавлен в «Избранное» — открой этот чат, чтобы увидеть карточку.")
++        }))
+     }, openSource: {
+         context.sharedContext.applicationBindings.openUrl(flashgramSourceUrl)
+     })
+@@ -241,9 +276,10 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+ 
+     let signal = combineLatest(queue: .mainQueue(),
+         context.sharedContext.presentationData,
+-        settingsPromise.get()
++        settingsPromise.get(),
++        giftStatusPromise.get()
+     )
+-    |> map { presentationData, settings -> (ItemListControllerState, (ItemListNodeState, Any)) in
++    |> map { presentationData, settings, giftStatus -> (ItemListControllerState, (ItemListNodeState, Any)) in
+         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text("Flashgram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
+         var entries: [FlashgramSettingsEntry] = [
+             .appearanceHeader,
+@@ -256,6 +292,10 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+         if settings.localGiftsEnabled {
+             entries.append(.localStarsAmount(settings.localStars))
+             entries.append(.localGramAmount(settings.localGram))
++            entries.append(.createLocalGift)
++            if !giftStatus.isEmpty {
++                entries.append(.localGiftStatus(giftStatus))
++            }
+         }
+         entries.append(.localGiftsFooter)
+         entries.append(.aboutHeader)
+@@ -265,6 +305,9 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+         let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, animateChanges: true)
+         return (controllerState, (listState, arguments))
+     }
++    |> afterDisposed {
++        giftActionDisposable.dispose()
++    }
+ 
+     return ItemListController(context: context, state: signal)
+ }
