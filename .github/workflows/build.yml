@@ -86,7 +86,16 @@ jobs:
           mkdir -p /Users/Shared
           git clone --depth 1 --branch "$REF" "$UPSTREAM" /Users/Shared/telegram-ios
           cd /Users/Shared/telegram-ios
-          git submodule update --init --recursive --jobs 8
+          # Shallow submodules with modest parallelism: the full recursive clone was starving the
+          # Intel runner (lost communication after ~45 min). Retry to ride out transient network drops.
+          git config submodule.fetchJobs 4
+          ok=0
+          for attempt in 1 2 3; do
+            echo "submodule update attempt $attempt"
+            if git submodule update --init --recursive --depth 1 --jobs 4; then ok=1; break; fi
+            echo "submodule update failed, retrying..."; sleep 20
+          done
+          if [ "$ok" != "1" ]; then echo "::error::submodule update failed after retries"; exit 1; fi
           git rev-parse HEAD > "$RUNNER_TEMP/upstream-commit.txt"
           df -h /
 
