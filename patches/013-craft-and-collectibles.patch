@@ -1,0 +1,268 @@
+diff --git a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+index 12e500e1..cf8b6cb3 100644
+--- a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
++++ b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+@@ -100,10 +100,12 @@ private final class FlashgramSettingsControllerArguments {
+     let cycleLocalStars: () -> Void
+     let cycleLocalGram: () -> Void
+     let createLocalGift: () -> Void
++    let craftGift: () -> Void
++    let openCollection: () -> Void
+     let clearCollection: () -> Void
+     let openSource: () -> Void
+ 
+-    init(updateShowSeconds: @escaping (Bool) -> Void, updateHideStories: @escaping (Bool) -> Void, updateGhostMode: @escaping (Bool) -> Void, updateLocalGiftsEnabled: @escaping (Bool) -> Void, cycleLocalStars: @escaping () -> Void, cycleLocalGram: @escaping () -> Void, createLocalGift: @escaping () -> Void, clearCollection: @escaping () -> Void, openSource: @escaping () -> Void) {
++    init(updateShowSeconds: @escaping (Bool) -> Void, updateHideStories: @escaping (Bool) -> Void, updateGhostMode: @escaping (Bool) -> Void, updateLocalGiftsEnabled: @escaping (Bool) -> Void, cycleLocalStars: @escaping () -> Void, cycleLocalGram: @escaping () -> Void, createLocalGift: @escaping () -> Void, craftGift: @escaping () -> Void, openCollection: @escaping () -> Void, clearCollection: @escaping () -> Void, openSource: @escaping () -> Void) {
+         self.updateShowSeconds = updateShowSeconds
+         self.updateHideStories = updateHideStories
+         self.updateGhostMode = updateGhostMode
+@@ -111,6 +113,8 @@ private final class FlashgramSettingsControllerArguments {
+         self.cycleLocalStars = cycleLocalStars
+         self.cycleLocalGram = cycleLocalGram
+         self.createLocalGift = createLocalGift
++        self.craftGift = craftGift
++        self.openCollection = openCollection
+         self.clearCollection = clearCollection
+         self.openSource = openSource
+     }
+@@ -136,8 +140,10 @@ private enum FlashgramSettingsEntry: ItemListNodeEntry {
+     case localStarsAmount(Int)
+     case localGramAmount(Int)
+     case createLocalGift
++    case craftGift
+     case localGiftStatus(String)
+     case collectionInfo(Int)
++    case openCollection(Int)
+     case clearCollection
+     case localGiftsFooter
+     case aboutHeader
+@@ -151,7 +157,7 @@ private enum FlashgramSettingsEntry: ItemListNodeEntry {
+             return FlashgramSettingsSection.appearance.rawValue
+         case .privacyHeader, .ghostMode, .privacyFooter:
+             return FlashgramSettingsSection.privacy.rawValue
+-        case .localGiftsHeader, .localGiftsToggle, .localStarsAmount, .localGramAmount, .createLocalGift, .localGiftStatus, .collectionInfo, .clearCollection, .localGiftsFooter:
++        case .localGiftsHeader, .localGiftsToggle, .localStarsAmount, .localGramAmount, .createLocalGift, .craftGift, .localGiftStatus, .collectionInfo, .openCollection, .clearCollection, .localGiftsFooter:
+             return FlashgramSettingsSection.localGifts.rawValue
+         case .aboutHeader, .aboutText, .sourceAction, .sourceFooter:
+             return FlashgramSettingsSection.about.rawValue
+@@ -184,22 +190,26 @@ private enum FlashgramSettingsEntry: ItemListNodeEntry {
+             return 10
+         case .createLocalGift:
+             return 11
+-        case .localGiftStatus:
++        case .craftGift:
+             return 12
+-        case .collectionInfo:
++        case .localGiftStatus:
+             return 13
+-        case .clearCollection:
++        case .collectionInfo:
+             return 14
+-        case .localGiftsFooter:
++        case .openCollection:
+             return 15
+-        case .aboutHeader:
++        case .clearCollection:
+             return 16
+-        case .aboutText:
++        case .localGiftsFooter:
+             return 17
+-        case .sourceAction:
++        case .aboutHeader:
+             return 18
+-        case .sourceFooter:
++        case .aboutText:
+             return 19
++        case .sourceAction:
++            return 20
++        case .sourceFooter:
++            return 21
+         }
+     }
+ 
+@@ -248,10 +258,18 @@ private enum FlashgramSettingsEntry: ItemListNodeEntry {
+             return ItemListActionItem(presentationData: presentationData, title: "Подарить локальный подарок…", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
+                 arguments.createLocalGift()
+             })
++        case .craftGift:
++            return ItemListActionItem(presentationData: presentationData, title: "Скрафтить подарок…", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
++                arguments.craftGift()
++            })
+         case let .localGiftStatus(text):
+             return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)
+         case let .collectionInfo(count):
+             return ItemListTextItem(presentationData: presentationData, text: .plain("В твоей коллекции: \(count)"), sectionId: self.section)
++        case let .openCollection(count):
++            return ItemListActionItem(presentationData: presentationData, title: "Витрина коллекции (\(count))", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
++                arguments.openCollection()
++            })
+         case .clearCollection:
+             return ItemListActionItem(presentationData: presentationData, title: "Очистить коллекцию", kind: .destructive, alignment: .natural, sectionId: self.section, style: .blocks, action: {
+                 arguments.clearCollection()
+@@ -383,6 +401,75 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+             ])
+             presentControllerImpl?(actionSheet, nil)
+         }))
++    }, craftGift: {
++        // Craft: combine two catalog gifts into one local "crafted" card, placed in Saved Messages. Purely local,
++        // like the composer — nothing is bought or sent. Mirrors DuckGram's craft as a local approximation.
++        giftStatusPromise.set("Загрузка каталога подарков…")
++        giftActionDisposable.set((context.engine.payments.cachedStarGifts()
++        |> take(1)
++        |> deliverOnMainQueue).start(next: { gifts in
++            let generic: [StarGift.Gift] = (gifts ?? []).compactMap { item in
++                if case let .generic(gift) = item {
++                    return gift
++                }
++                return nil
++            }.sorted(by: { $0.price < $1.price })
++            guard generic.count >= 2 else {
++                giftStatusPromise.set("Для крафта нужно минимум 2 подарка в каталоге. Открой раздел подарков в Telegram и попробуй снова.")
++                return
++            }
++            let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++            let craftWith: (StarGift.Gift, StarGift.Gift) -> Void = { first, second in
++                let total = first.price + second.price
++                let result = first.price >= second.price ? first : second
++                giftActionDisposable.set((flashgramInsertLocalGift(account: context.account, peerId: context.account.peerId, gift: .generic(result), text: "Скрафчено из 2 подарков: \(first.price)⭐ + \(second.price)⭐ = \(total)⭐")
++                |> deliverOnMainQueue).start(next: { _ in
++                    flashgramAppendCollection(FlashgramCollectedGift(price: total, peerTitle: "Craft", date: Date().timeIntervalSince1970))
++                    collectionCountPromise.set(flashgramLoadCollection().count)
++                    giftStatusPromise.set("Готово! Скрафченный подарок (\(total)⭐) добавлен в Избранное.")
++                }))
++            }
++            let pickSecond: (StarGift.Gift) -> Void = { first in
++                let sheet = ActionSheetController(presentationData: presentationData)
++                var items: [ActionSheetItem] = []
++                items.append(ActionSheetTextItem(title: "Второй подарок для крафта"))
++                for gift in generic.prefix(24) {
++                    items.append(ActionSheetButtonItem(title: "Подарок за \(gift.price) ⭐", action: { [weak sheet] in
++                        sheet?.dismissAnimated()
++                        craftWith(first, gift)
++                    }))
++                }
++                sheet.setItemGroups([
++                    ActionSheetItemGroup(items: items),
++                    ActionSheetItemGroup(items: [
++                        ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak sheet] in
++                            sheet?.dismissAnimated()
++                        })
++                    ])
++                ])
++                presentControllerImpl?(sheet, nil)
++            }
++            let firstSheet = ActionSheetController(presentationData: presentationData)
++            var firstItems: [ActionSheetItem] = []
++            firstItems.append(ActionSheetTextItem(title: "Первый подарок для крафта — результат появится в Избранном локально"))
++            for gift in generic.prefix(24) {
++                firstItems.append(ActionSheetButtonItem(title: "Подарок за \(gift.price) ⭐", action: { [weak firstSheet] in
++                    firstSheet?.dismissAnimated()
++                    pickSecond(gift)
++                }))
++            }
++            firstSheet.setItemGroups([
++                ActionSheetItemGroup(items: firstItems),
++                ActionSheetItemGroup(items: [
++                    ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak firstSheet] in
++                        firstSheet?.dismissAnimated()
++                    })
++                ])
++            ])
++            presentControllerImpl?(firstSheet, nil)
++        }))
++    }, openCollection: {
++        pushControllerImpl?(flashgramCollectionController(context: context))
+     }, clearCollection: {
+         flashgramClearCollection()
+         collectionCountPromise.set(0)
+@@ -415,11 +502,13 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+             entries.append(.localStarsAmount(settings.localStars))
+             entries.append(.localGramAmount(settings.localGram))
+             entries.append(.createLocalGift)
++            entries.append(.craftGift)
+             if !giftStatus.isEmpty {
+                 entries.append(.localGiftStatus(giftStatus))
+             }
+             entries.append(.collectionInfo(collectionCount))
+             if collectionCount > 0 {
++                entries.append(.openCollection(collectionCount))
+                 entries.append(.clearCollection)
+             }
+         }
+@@ -444,3 +533,76 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+     }
+     return controller
+ }
++
++// Flashgram: the "collectibles showcase" — a local gallery of every gift the composer/craft created, read from the
++// same local store. Nothing here touches the network; it only lists what is stored on this device.
++private enum FlashgramCollectionSection: Int32 {
++    case gifts
++}
++
++private enum FlashgramCollectionEntry: ItemListNodeEntry {
++    case header
++    case empty
++    case gift(Int, Int64, String, String)
++    case footer
++
++    var section: ItemListSectionId {
++        return FlashgramCollectionSection.gifts.rawValue
++    }
++
++    var stableId: Int32 {
++        switch self {
++        case .header:
++            return 0
++        case .empty:
++            return 1
++        case let .gift(index, _, _, _):
++            return 100 + Int32(index)
++        case .footer:
++            return 1000000
++        }
++    }
++
++    static func <(lhs: FlashgramCollectionEntry, rhs: FlashgramCollectionEntry) -> Bool {
++        return lhs.stableId < rhs.stableId
++    }
++
++    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
++        switch self {
++        case .header:
++            return ItemListSectionHeaderItem(presentationData: presentationData, text: "ТВОЯ КОЛЛЕКЦИЯ", sectionId: self.section)
++        case .empty:
++            return ItemListTextItem(presentationData: presentationData, text: .plain("Коллекция пуста. Создай локальный подарок или скрафти — он появится здесь."), sectionId: self.section)
++        case let .gift(_, price, peerTitle, dateString):
++            return ItemListActionItem(presentationData: presentationData, title: "\(price) ⭐ · \(peerTitle) · \(dateString)", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {})
++        case .footer:
++            return ItemListTextItem(presentationData: presentationData, text: .plain("Всё локально: коллекция видна только тебе, ничего не куплено и никому не отправлено."), sectionId: self.section)
++        }
++    }
++}
++
++private func flashgramCollectionController(context: AccountContext) -> ViewController {
++    let formatter = DateFormatter()
++    formatter.dateStyle = .short
++    formatter.timeStyle = .short
++
++    let signal = context.sharedContext.presentationData
++    |> map { presentationData -> (ItemListControllerState, (ItemListNodeState, Any)) in
++        let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text("Витрина коллекции"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
++        let collection = flashgramLoadCollection()
++        var entries: [FlashgramCollectionEntry] = [.header]
++        if collection.isEmpty {
++            entries.append(.empty)
++        } else {
++            for (index, gift) in collection.enumerated() {
++                let dateString = formatter.string(from: Date(timeIntervalSince1970: gift.date))
++                entries.append(.gift(index, gift.price, gift.peerTitle, dateString))
++            }
++        }
++        entries.append(.footer)
++        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, animateChanges: false)
++        return (controllerState, (listState, 0 as Any))
++    }
++
++    return ItemListController(context: context, state: signal)
++}
