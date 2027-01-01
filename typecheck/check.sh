@@ -13,6 +13,6 @@ swiftc -swift-version 5 -typecheck -module-name ChatListUI -I out real/*.swift 2
 [ "${PIPESTATUS[0]}" = 0 ] || rc=1
 echo "== warnings in TelegramCore"; swiftc -swift-version 5 -typecheck -module-name TelegramCore -I out TelegramCore/*.swift 2>&1 | grep -E "warning|error" | grep FlashgramLocal | sort -u
 echo "== syntax of every changed Telegram file"; mkdir -p out/p; for f in parse/*.txt; do cp $f out/p/$(basename $f .txt).swift; done; ls out/p | wc -l
-swiftc -swift-version 5 -frontend -parse out/p/*.swift 2>&1 | grep -E "error" | sort -u | head -40; [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+swiftc -swift-version 5 -parse out/p/*.swift 2>&1 | grep -E "error" | sort -u | head -40; [ "${PIPESTATUS[0]}" = 0 ] || rc=1
 echo "== canary, must fail"; swiftc -swift-version 5 -typecheck -I out canary/c.swift 2>&1 | grep -E "error|warning" | sort -u; swiftc -typecheck canary/w.swift 2>&1 | grep warning | sort -u; echo "RESULT rc=$rc"
 exit $rc
