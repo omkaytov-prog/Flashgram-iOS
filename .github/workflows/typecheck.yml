@@ -1,0 +1,14 @@
+name: Type check
+on:
+  push:
+    branches: [typecheck]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: swift:6.1
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash typecheck/check.sh
