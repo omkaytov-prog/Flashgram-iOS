@@ -12,7 +12,7 @@ index 1bf9c6b0..e41f1749 100644
          "//submodules/TelegramUI/Components/Stories/StoryPeerListComponent",
 diff --git a/submodules/ChatListUI/Sources/FlashgramGifts.swift b/submodules/ChatListUI/Sources/FlashgramGifts.swift
 new file mode 100644
-index 00000000..4b51d3cc
+index 00000000..18dad347
 --- /dev/null
 +++ b/submodules/ChatListUI/Sources/FlashgramGifts.swift
 @@ -0,0 +1,869 @@
@@ -447,7 +447,7 @@ index 00000000..4b51d3cc
 +                let date = Int32(clamping: Int64(firstDate) + Int64(form.interval) * Int64(index))
 +                let delivery = FlashgramGiftDelivery(operationId: operationId, accountPeerId: accountPeerId, gift: gift, senderPeerId: isOwn ? form.sender?.id : accountPeerId, recipientPeerId: recipient.id, text: form.text.isEmpty ? nil : form.text, date: date, title: title)
 +                if date <= now {
-+                    deliveries.append(flashgramDeliverGift(postbox: context.account.postbox, accountPeerId: accountPeerId, delivery: delivery))
++                    deliveries.append(flashgramDeliverGift(account: context.account, delivery: delivery))
 +                } else {
 +                    scheduled.append(delivery)
 +                }
@@ -717,7 +717,7 @@ index 00000000..4b51d3cc
 +            flashgramRemoveProfileGifts(uids: [uid])
 +            flashgramAddOperation(FlashgramOperation(uid: operationId, accountPeerId: accountPeerId, kind: .gifts, amount: 0, title: title, date: flashgramNow(), removedGifts: [gift]))
 +            let delivery = FlashgramGiftDelivery(operationId: operationId, accountPeerId: accountPeerId, gift: transferred, senderPeerId: owner.id, recipientPeerId: recipient.id, text: nil, date: flashgramNow(), title: title)
-+            host?.run(flashgramDeliverGift(postbox: context.account.postbox, accountPeerId: accountPeerId, delivery: delivery), next: { _ in
++            host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
 +                host?.message("Готово. Передача видна только на этом устройстве, её можно отменить в «Истории операций».")
 +            })
 +        }
@@ -748,7 +748,7 @@ index 00000000..4b51d3cc
 +                flashgramEnableLocalGifts()
 +                // From the account to itself: the card goes to Saved Messages, the gift to the profile.
 +                let delivery = FlashgramGiftDelivery(operationId: UUID().uuidString, accountPeerId: accountPeerId, gift: .unique(unique), senderPeerId: accountPeerId, recipientPeerId: accountPeerId, text: text, date: flashgramNow(), title: "Крафт: \(flashgramGiftTitle(.unique(unique)))")
-+                host?.run(flashgramDeliverGift(postbox: context.account.postbox, accountPeerId: accountPeerId, delivery: delivery), next: { _ in
++                host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
 +                    host?.message("Готово! \(flashgramGiftTitle(.unique(unique))) добавлен в Избранное и в твой профиль.")
 +                })
 +            }))
@@ -772,7 +772,7 @@ index 00000000..4b51d3cc
 +                            flashgramRemoveScheduledGift(uid: uid)
 +                            var delivery = item
 +                            delivery.date = flashgramNow()
-+                            host?.run(flashgramDeliverGift(postbox: context.account.postbox, accountPeerId: accountPeerId, delivery: delivery), next: { _ in
++                            host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
 +                                host?.message("Готово.")
 +                            })
 +                        }),
@@ -822,7 +822,7 @@ index 00000000..4b51d3cc
 +                            guard let current = flashgramLoadOperations(accountPeerId: accountPeerId).first(where: { $0.uid == uid }) else {
 +                                return
 +                            }
-+                            host?.run(flashgramUndoOperation(postbox: context.account.postbox, operation: current), next: { _ in
++                            host?.run(flashgramUndoOperation(account: context.account, operation: current), next: { _ in
 +                                context.starsContext?.load(force: true)
 +                            })
 +                        })
@@ -1275,7 +1275,7 @@ index 00000000..c01001c5
 +}
 diff --git a/submodules/ChatListUI/Sources/FlashgramMoney.swift b/submodules/ChatListUI/Sources/FlashgramMoney.swift
 new file mode 100644
-index 00000000..9de8a156
+index 00000000..d0f1ef90
 --- /dev/null
 +++ b/submodules/ChatListUI/Sources/FlashgramMoney.swift
 @@ -0,0 +1,227 @@
@@ -1397,7 +1397,7 @@ index 00000000..9de8a156
 +                    })
 +                }),
 +                (title: "Отменить и вернуть сумму", isDestructive: true, action: {
-+                    host?.run(flashgramUndoOperation(postbox: context.account.postbox, operation: operation), next: { _ in
++                    host?.run(flashgramUndoOperation(account: context.account, operation: operation), next: { _ in
 +                        flashgramReloadBalance(context: context, ton: ton)
 +                    })
 +                }),
@@ -1426,7 +1426,7 @@ index 00000000..9de8a156
 +        let update: (@escaping (inout FlashgramPostStats) -> Void) -> Void = { [weak host] f in
 +            var stats = flashgramPostStats(messageId) ?? FlashgramPostStats()
 +            f(&stats)
-+            host?.run(flashgramSetPostStats(postbox: context.account.postbox, id: messageId, stats: stats), next: { _ in })
++            host?.run(flashgramSetPostStats(account: context.account, id: messageId, stats: stats), next: { _ in })
 +        }
 +        let editCounter: (String, Int64?, @escaping (Int64?) -> Void) -> Void = { [weak host] title, value, apply in
 +            host?.edit(title, "До 1 000 000 000. Пустое поле вернёт настоящее число.", value: value.flatMap { "\($0)" } ?? "", placeholder: "1000", limit: 10, apply: { text in
@@ -2569,10 +2569,10 @@ index c3f81b5f..836b2785 100644
          self.managedOperationsDisposable.add(managedSynchronizeViewStoriesOperations(postbox: self.postbox, network: self.network, stateManager: self.stateManager, mainApp: !supplementary).start())
 diff --git a/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift b/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift
 new file mode 100644
-index 00000000..30274cf2
+index 00000000..51875be4
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift
-@@ -0,0 +1,750 @@
+@@ -0,0 +1,756 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
@@ -3038,7 +3038,7 @@ index 00000000..30274cf2
 +
 +/// Puts the gift into the recipient's local profile and its card into the chat. The card is a local message of this
 +/// device; nothing is bought, paid or sent.
-+public func flashgramDeliverGift(postbox: Postbox, accountPeerId: PeerId, delivery: FlashgramGiftDelivery) -> Signal<Void, NoError> {
++func flashgramDeliverGift(postbox: Postbox, accountPeerId: PeerId, delivery: FlashgramGiftDelivery) -> Signal<Void, NoError> {
 +    let recipientPeerId = PeerId(delivery.recipientId)
 +    let senderPeerId = delivery.senderId.flatMap { PeerId($0) }
 +    let isIncoming = recipientPeerId == accountPeerId
@@ -3077,6 +3077,10 @@ index 00000000..30274cf2
 +        flashgramRecordGifts(operationId: delivery.operationId, accountPeerId: accountPeerId, title: delivery.title, date: delivery.date, giftUids: giftUids, messageIds: messageId.flatMap { [$0] } ?? [])
 +        return Void()
 +    }
++}
++
++public func flashgramDeliverGift(account: Account, delivery: FlashgramGiftDelivery) -> Signal<Void, NoError> {
++    return flashgramDeliverGift(postbox: account.postbox, accountPeerId: account.peerId, delivery: delivery)
 +}
 +
 +/// Delivers the gifts whose time has come, also those that came due while the app was closed.
@@ -3191,7 +3195,8 @@ index 00000000..30274cf2
 +}
 +
 +/// Undoes what the operation did: its gifts, their cards, the gifts still waiting, and the balance.
-+public func flashgramUndoOperation(postbox: Postbox, operation: FlashgramOperation) -> Signal<Void, NoError> {
++public func flashgramUndoOperation(account: Account, operation: FlashgramOperation) -> Signal<Void, NoError> {
++    let postbox = account.postbox
 +    flashgramRemoveProfileGifts(uids: operation.giftUids)
 +    if !operation.removedGifts.isEmpty {
 +        let _ = flashgramAppendProfileGifts(operation.removedGifts)
@@ -3246,7 +3251,8 @@ index 00000000..30274cf2
 +    return posts[flashgramPostKey(id)]
 +}
 +
-+public func flashgramSetPostStats(postbox: Postbox, id: EngineMessage.Id, stats: FlashgramPostStats) -> Signal<Void, NoError> {
++public func flashgramSetPostStats(account: Account, id: EngineMessage.Id, stats: FlashgramPostStats) -> Signal<Void, NoError> {
++    let postbox = account.postbox
 +    flashgramPosts.update { posts in
 +        var posts = posts
 +        if stats.isEmpty {
