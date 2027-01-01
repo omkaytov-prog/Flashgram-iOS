@@ -463,7 +463,7 @@ public func flashgramUpdateScheduledGift(uid: String, _ f: (FlashgramGiftDeliver
 
 /// Puts the gift into the recipient's local profile and its card into the chat. The card is a local message of this
 /// device; nothing is bought, paid or sent.
-public func flashgramDeliverGift(postbox: Postbox, accountPeerId: PeerId, delivery: FlashgramGiftDelivery) -> Signal<Void, NoError> {
+func flashgramDeliverGift(postbox: Postbox, accountPeerId: PeerId, delivery: FlashgramGiftDelivery) -> Signal<Void, NoError> {
     let recipientPeerId = PeerId(delivery.recipientId)
     let senderPeerId = delivery.senderId.flatMap { PeerId($0) }
     let isIncoming = recipientPeerId == accountPeerId
@@ -502,6 +502,10 @@ public func flashgramDeliverGift(postbox: Postbox, accountPeerId: PeerId, delive
         flashgramRecordGifts(operationId: delivery.operationId, accountPeerId: accountPeerId, title: delivery.title, date: delivery.date, giftUids: giftUids, messageIds: messageId.flatMap { [$0] } ?? [])
         return Void()
     }
+}
+
+public func flashgramDeliverGift(account: Account, delivery: FlashgramGiftDelivery) -> Signal<Void, NoError> {
+    return flashgramDeliverGift(postbox: account.postbox, accountPeerId: account.peerId, delivery: delivery)
 }
 
 /// Delivers the gifts whose time has come, also those that came due while the app was closed.
@@ -616,7 +620,8 @@ public func flashgramSetLocalBalance(ton: Bool, value: Int64?) {
 }
 
 /// Undoes what the operation did: its gifts, their cards, the gifts still waiting, and the balance.
-public func flashgramUndoOperation(postbox: Postbox, operation: FlashgramOperation) -> Signal<Void, NoError> {
+public func flashgramUndoOperation(account: Account, operation: FlashgramOperation) -> Signal<Void, NoError> {
+    let postbox = account.postbox
     flashgramRemoveProfileGifts(uids: operation.giftUids)
     if !operation.removedGifts.isEmpty {
         let _ = flashgramAppendProfileGifts(operation.removedGifts)
@@ -671,7 +676,8 @@ public func flashgramPostStats(_ id: EngineMessage.Id) -> FlashgramPostStats? {
     return posts[flashgramPostKey(id)]
 }
 
-public func flashgramSetPostStats(postbox: Postbox, id: EngineMessage.Id, stats: FlashgramPostStats) -> Signal<Void, NoError> {
+public func flashgramSetPostStats(account: Account, id: EngineMessage.Id, stats: FlashgramPostStats) -> Signal<Void, NoError> {
+    let postbox = account.postbox
     flashgramPosts.update { posts in
         var posts = posts
         if stats.isEmpty {

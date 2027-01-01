@@ -429,7 +429,7 @@ func flashgramGiftFormController(context: AccountContext, owner: EnginePeer?) ->
                 let date = Int32(clamping: Int64(firstDate) + Int64(form.interval) * Int64(index))
                 let delivery = FlashgramGiftDelivery(operationId: operationId, accountPeerId: accountPeerId, gift: gift, senderPeerId: isOwn ? form.sender?.id : accountPeerId, recipientPeerId: recipient.id, text: form.text.isEmpty ? nil : form.text, date: date, title: title)
                 if date <= now {
-                    deliveries.append(flashgramDeliverGift(postbox: context.account.postbox, accountPeerId: accountPeerId, delivery: delivery))
+                    deliveries.append(flashgramDeliverGift(account: context.account, delivery: delivery))
                 } else {
                     scheduled.append(delivery)
                 }
@@ -699,7 +699,7 @@ private func flashgramOpenGiftActions(context: AccountContext, host: FlashgramMe
             flashgramRemoveProfileGifts(uids: [uid])
             flashgramAddOperation(FlashgramOperation(uid: operationId, accountPeerId: accountPeerId, kind: .gifts, amount: 0, title: title, date: flashgramNow(), removedGifts: [gift]))
             let delivery = FlashgramGiftDelivery(operationId: operationId, accountPeerId: accountPeerId, gift: transferred, senderPeerId: owner.id, recipientPeerId: recipient.id, text: nil, date: flashgramNow(), title: title)
-            host?.run(flashgramDeliverGift(postbox: context.account.postbox, accountPeerId: accountPeerId, delivery: delivery), next: { _ in
+            host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
                 host?.message("Готово. Передача видна только на этом устройстве, её можно отменить в «Истории операций».")
             })
         }
@@ -730,7 +730,7 @@ func flashgramCraft(context: AccountContext, host: FlashgramMenuHost) {
                 flashgramEnableLocalGifts()
                 // From the account to itself: the card goes to Saved Messages, the gift to the profile.
                 let delivery = FlashgramGiftDelivery(operationId: UUID().uuidString, accountPeerId: accountPeerId, gift: .unique(unique), senderPeerId: accountPeerId, recipientPeerId: accountPeerId, text: text, date: flashgramNow(), title: "Крафт: \(flashgramGiftTitle(.unique(unique)))")
-                host?.run(flashgramDeliverGift(postbox: context.account.postbox, accountPeerId: accountPeerId, delivery: delivery), next: { _ in
+                host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
                     host?.message("Готово! \(flashgramGiftTitle(.unique(unique))) добавлен в Избранное и в твой профиль.")
                 })
             }))
@@ -754,7 +754,7 @@ func flashgramHistoryController(context: AccountContext) -> ViewController {
                             flashgramRemoveScheduledGift(uid: uid)
                             var delivery = item
                             delivery.date = flashgramNow()
-                            host?.run(flashgramDeliverGift(postbox: context.account.postbox, accountPeerId: accountPeerId, delivery: delivery), next: { _ in
+                            host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
                                 host?.message("Готово.")
                             })
                         }),
@@ -804,7 +804,7 @@ func flashgramHistoryController(context: AccountContext) -> ViewController {
                             guard let current = flashgramLoadOperations(accountPeerId: accountPeerId).first(where: { $0.uid == uid }) else {
                                 return
                             }
-                            host?.run(flashgramUndoOperation(postbox: context.account.postbox, operation: current), next: { _ in
+                            host?.run(flashgramUndoOperation(account: context.account, operation: current), next: { _ in
                                 context.starsContext?.load(force: true)
                             })
                         })

@@ -121,7 +121,7 @@ public extension EnginePeer {
     var profileBackgroundEmojiId: Int64? { return nil }
 }
 extension EnginePeer: Codable { public init(from decoder: Decoder) throws { fatalError() }; public func encode(to encoder: Encoder) throws {} }
-public final class Account { public let peerId = PeerId(0); public let postbox: Postbox; init() { fatalError() } }
+public final class Account { public let peerId: PeerId; public let postbox: Postbox; public init(peerId: PeerId, postbox: Postbox) { self.peerId = peerId; self.postbox = postbox } }
 public enum GetUniqueStarGiftError { case generic }
 public enum ResolvePeerResult { case progress; case result(EnginePeer?) }
 public protocol TelegramEngineDataItem { associatedtype Result }

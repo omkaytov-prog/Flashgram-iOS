@@ -14,11 +14,11 @@ expect(flashgramParseDate("32.13.2026"), nil, "bad date"); expect(flashgramParse
 expect(flashgramParseGram("1,5"), 1_500_000_000, "gram"); expect(flashgramParseGram("0.000000001"), 1, "nano"); expect(flashgramParseGram("1.2.3"), nil, "bad gram"); expect(flashgramParseGram("-1"), nil, "negative gram"); expect(flashgramParseGram("1."), nil, "gram without decimals")
 expect(flashgramGramText(1_500_000_000), "1,5", "gram text"); expect(flashgramGramText(-1), "-0,000000001", "nano text"); expect(flashgramGramText(1_000_000_000_000), "1000", "whole gram")
 // gifts
-let me = PeerId(100), other = PeerId(200), postbox = Postbox()
+let me = PeerId(100), other = PeerId(200), postbox = Postbox(), account = Account(peerId: me, postbox: postbox)
 flashgramClearLocalData(accountPeerId: me)
 let file = TelegramMediaFile(fileId: MediaId(namespace: 0, id: 7))
 let gift = StarGift.Gift(id: 1, title: "Cake", file: file, price: 50)
-func deliver(_ g: StarGift, from: PeerId?, to: PeerId, op: String) { let d = FlashgramGiftDelivery(operationId: op, accountPeerId: me, gift: g, senderPeerId: from, recipientPeerId: to, text: "hi", date: 1000, title: "t"); let _ = flashgramDeliverGift(postbox: postbox, accountPeerId: me, delivery: d).start() }
+func deliver(_ g: StarGift, from: PeerId?, to: PeerId, op: String) { let d = FlashgramGiftDelivery(operationId: op, accountPeerId: me, gift: g, senderPeerId: from, recipientPeerId: to, text: "hi", date: 1000, title: "t"); let _ = flashgramDeliverGift(account: account, delivery: d).start() }
 deliver(.generic(gift), from: nil, to: me, op: "a")
 expect(postbox.tx.added.count, 0, "no card without a sender"); expect(flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: me).count, 1, "own gift")
 deliver(.generic(gift), from: other, to: me, op: "b")
@@ -28,7 +28,7 @@ deliver(.generic(gift), from: me, to: other, op: "c"); deliver(.generic(gift), f
 expect(postbox.tx.added.last?.flags.contains(.Incoming), false, "outgoing"); expect(flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: other).count, 2, "gifts of the recipient")
 expect(flashgramLoadOperations(accountPeerId: me).count, 3, "two gifts of one form are one operation")
 let c = flashgramLoadOperations(accountPeerId: me).first(where: { $0.uid == "c" })!
-let _ = flashgramUndoOperation(postbox: postbox, operation: c).start()
+let _ = flashgramUndoOperation(account: account, operation: c).start()
 expect(flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: other).count, 0, "undo removes gifts"); expect(postbox.tx.deleted.count, 2, "undo removes cards"); expect(flashgramLoadOperations(accountPeerId: me).count, 2, "undo removes the entry")
 // order
 let uids = flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: me).map { $0.uid }
@@ -42,7 +42,7 @@ expect(flashgramAppendProfileGifts([copy, copy]).count, 1, "one of two equal"); 
 // balances
 flashgramSetLocalBalance(ton: false, value: 100); expect(flashgramLocalBalance(ton: false), 100, "stars"); expect(flashgramLocalBalance(ton: true), nil, "real gram")
 flashgramAddOperation(FlashgramOperation(uid: "m", accountPeerId: me, kind: .stars, amount: -40, title: "x", date: 1)); flashgramSetLocalBalance(ton: false, value: 60)
-let _ = flashgramUndoOperation(postbox: postbox, operation: flashgramLoadOperations(accountPeerId: me).first(where: { $0.uid == "m" })!).start(); expect(flashgramLocalBalance(ton: false), 100, "undo returns the sum")
+let _ = flashgramUndoOperation(account: account, operation: flashgramLoadOperations(accountPeerId: me).first(where: { $0.uid == "m" })!).start(); expect(flashgramLocalBalance(ton: false), 100, "undo returns the sum")
 // waiting
 flashgramScheduleGifts([FlashgramGiftDelivery(operationId: "s", accountPeerId: me, gift: .generic(gift), senderPeerId: nil, recipientPeerId: me, text: nil, date: flashgramNow() + 99, title: "t")]); expect(flashgramLoadScheduledGifts(accountPeerId: me).count, 1, "waits")
 // profile
@@ -51,7 +51,7 @@ flashgramUpdateLocalProfile(me, { p in var p = p; p.ratingPoints = nil; return p
 flashgramUpdateLocalProfile(me, { p in var p = p; p.phone = "+888"; return p })
 // posts
 let post = MessageId(peerId: other, namespace: 0, id: 9)
-let _ = flashgramSetPostStats(postbox: postbox, id: post, stats: FlashgramPostStats(views: 5, reactions: [MessageReaction(value: .stars, count: 3, chosenOrder: nil)])).start(); expect(flashgramHasLocalStarsReaction(post), true, "local stars")
+let _ = flashgramSetPostStats(account: account, id: post, stats: FlashgramPostStats(views: 5, reactions: [MessageReaction(value: .stars, count: 3, chosenOrder: nil)])).start(); expect(flashgramHasLocalStarsReaction(post), true, "local stars")
 // files
 Thread.sleep(forTimeInterval: 1.0)
 let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]

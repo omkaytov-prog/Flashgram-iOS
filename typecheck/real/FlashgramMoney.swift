@@ -116,7 +116,7 @@ private func flashgramAddBalanceRows(context: AccountContext, host: FlashgramMen
                     })
                 }),
                 (title: "Отменить и вернуть сумму", isDestructive: true, action: {
-                    host?.run(flashgramUndoOperation(postbox: context.account.postbox, operation: operation), next: { _ in
+                    host?.run(flashgramUndoOperation(account: context.account, operation: operation), next: { _ in
                         flashgramReloadBalance(context: context, ton: ton)
                     })
                 }),
@@ -145,7 +145,7 @@ public func flashgramPostStatsController(context: AccountContext, messageId: Eng
         let update: (@escaping (inout FlashgramPostStats) -> Void) -> Void = { [weak host] f in
             var stats = flashgramPostStats(messageId) ?? FlashgramPostStats()
             f(&stats)
-            host?.run(flashgramSetPostStats(postbox: context.account.postbox, id: messageId, stats: stats), next: { _ in })
+            host?.run(flashgramSetPostStats(account: context.account, id: messageId, stats: stats), next: { _ in })
         }
         let editCounter: (String, Int64?, @escaping (Int64?) -> Void) -> Void = { [weak host] title, value, apply in
             host?.edit(title, "До 1 000 000 000. Пустое поле вернёт настоящее число.", value: value.flatMap { "\($0)" } ?? "", placeholder: "1000", limit: 10, apply: { text in
