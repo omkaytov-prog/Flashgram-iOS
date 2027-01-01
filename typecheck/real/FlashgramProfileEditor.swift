@@ -47,25 +47,13 @@ private func flashgramParseBusinessHours(_ text: String) -> TelegramBusinessHour
     return TelegramBusinessHours(timezoneId: TimeZone.current.identifier, weeklyTimeIntervals: intervals.sorted(by: { $0.startMinute < $1.startMinute }))
 }
 
-/// The usernames in the text, or what is wrong with them.
-private func flashgramParseUsernames(_ text: String) -> (usernames: [String], problem: String?) {
-    var usernames: [String] = []
-    for word in flashgramWords(text) {
-        let username = flashgramCleanUsername(word)
-        if username.isEmpty {
-            continue
-        }
-        guard username.count <= 32, username.range(of: "^[A-Za-z][A-Za-z0-9_]*$", options: .regularExpression) != nil else {
-            return (usernames: [], problem: "Проверь юзернейм @\(username): можно латинские буквы, цифры и _.")
-        }
-        if !usernames.contains(where: { $0.lowercased() == username.lowercased() }) {
-            usernames.append(username)
-        }
+/// A colour of the user's own as #FF8A3D, one of Telegram's as its number.
+private func flashgramColorText(_ number: Int32) -> String {
+    guard let rgb = flashgramColorRgb(number: number) else {
+        return "\(number)"
     }
-    if usernames.count > 100 {
-        return (usernames: [], problem: "Можно добавить до 100 юзернеймов.")
-    }
-    return (usernames: usernames, problem: nil)
+    let digits = String(rgb, radix: 16, uppercase: true)
+    return "#" + String(repeating: "0", count: 6 - digits.count) + digits
 }
 
 func flashgramProfileEditorController(context: AccountContext, peer: EnginePeer) -> ViewController {
@@ -134,28 +122,7 @@ func flashgramProfileEditorController(context: AccountContext, peer: EnginePeer)
 
         rows.header("Данные")
         rows.link("usernames", "Юзернеймы", profile.usernames.isEmpty ? "нет" : "\(profile.usernames.count)", { [weak host] in
-            host?.edit("Юзернеймы", "Через пробел, в нужном порядке. Они добавляются к настоящим. Пустое поле уберёт все.", value: profile.usernames.map { "@\($0)" }.joined(separator: " "), placeholder: "@name @name2", limit: 4000, apply: { text in
-                let result = flashgramParseUsernames(text)
-                if let problem = result.problem {
-                    return problem
-                }
-                update { $0.usernames = result.usernames }
-                return nil
-            })
-        })
-        rows.button("copyUsernames", "Скопировать юзернеймы…", { [weak host] in
-            host?.pickPeer("Чьи юзернеймы скопировать") { source in
-                let found = ([source.addressName].compactMap { $0 } + source.usernames.filter { $0.isActive }.map { $0.username })
-                if found.isEmpty {
-                    host?.message("У этого профиля нет публичных юзернеймов.")
-                    return
-                }
-                update { profile in
-                    for username in found where !profile.usernames.contains(where: { $0.lowercased() == username.lowercased() }) {
-                        profile.usernames.append(username)
-                    }
-                }
-            }
+            host?.push(flashgramUsernamesController(context: context, peer: peer))
         })
         if isUser {
             rows.link("phone", "Номер профиля", profile.phone.isEmpty ? real : "+\(profile.phone)", { [weak host] in
@@ -168,33 +135,30 @@ func flashgramProfileEditorController(context: AccountContext, peer: EnginePeer)
                     return nil
                 })
             })
-            rows.link("level", "Уровень", profile.level.flatMap { "\($0)" } ?? real, { [weak host] in
-                host?.edit("Уровень", "От 0 до 999. Пустое поле вернёт настоящий рейтинг.", value: profile.level.flatMap { "\($0)" } ?? "", placeholder: "25", limit: 3, apply: { text in
-                    if text.isEmpty {
-                        update { $0.ratingPoints = nil }
-                        return nil
-                    }
-                    guard let value = Int64(text), value >= 0 else {
-                        return "Введи целое число от 0 до 999."
-                    }
-                    update { $0.ratingPoints = FlashgramLocalProfile.points(level: value) }
-                    return nil
-                })
+            if profile.phone.hasPrefix("888") {
+                flashgramAddCollectibleRows(context: context, host: host, rows: rows, peer: peer, name: profile.phone)
+            }
+            rows.link("rating", "Рейтинг", profile.level.flatMap { "уровень \($0)" } ?? real, { [weak host] in
+                host?.push(flashgramRatingController(context: context, peer: peer))
             })
-            rows.link("points", "Баллы рейтинга", profile.ratingPoints.flatMap { "\($0)" } ?? real, { [weak host] in
-                host?.edit("Баллы рейтинга", "Уровень посчитается сам. +500 добавит к текущим. Пустое поле вернёт настоящий рейтинг.", value: profile.ratingPoints.flatMap { "\($0)" } ?? "", placeholder: "10000", limit: 9, apply: { text in
-                    if text.isEmpty {
-                        update { $0.ratingPoints = nil }
-                        return nil
-                    }
-                    let isAddition = text.hasPrefix("+")
-                    guard let value = Int64(isAddition ? String(text.dropFirst()) : text), value >= 0 else {
-                        return "Введи целое число от нуля."
-                    }
-                    let limit = FlashgramLocalProfile.points(level: 1000) - 1
-                    update { $0.ratingPoints = min(limit, (isAddition ? ($0.ratingPoints ?? 0) : 0) + value) }
-                    return nil
-                })
+            rows.link("channel", "Канал в профиле", profile.personalChannelId.flatMap { $0 == 0 ? "скрыт" : "изменён" } ?? real, { [weak host] in
+                host?.choose("Канал в профиле", [
+                    (title: "Выбрать канал…", isDestructive: false, action: {
+                        host?.pickPeer("Какой канал показать", filter: [.onlyChannels]) { channel in
+                            guard case .channel = channel else {
+                                host?.message("Это не канал.")
+                                return
+                            }
+                            update { $0.personalChannelId = channel.id.toInt64() }
+                        }
+                    }),
+                    (title: "Убрать из профиля", isDestructive: false, action: {
+                        update { $0.personalChannelId = 0 }
+                    }),
+                    (title: "Вернуть настоящий", isDestructive: true, action: {
+                        update { $0.personalChannelId = nil }
+                    })
+                ])
             })
             rows.link("hours", "Часы работы", profile.businessHours == nil ? real : profile.businessHoursText, { [weak host] in
                 host?.edit("Часы работы", "Дни и время через запятую. Пустое поле вернёт настоящие.", value: profile.businessHoursText, placeholder: "пн-пт 09:00-18:00, сб 10:00-15:00", apply: { text in
@@ -244,28 +208,72 @@ func flashgramProfileEditorController(context: AccountContext, peer: EnginePeer)
                     return nil
                 })
             })
+            let editBoosts: (String, String, Int32?, Int32, @escaping (Int32?) -> Void) -> Void = { [weak host] title, placeholder, value, limit, apply in
+                host?.edit(title, "От 0 до \(limit). Пустое поле вернёт настоящее число. Возможности канала от этого не меняются.", value: value.flatMap { "\($0)" } ?? "", placeholder: placeholder, limit: 9, apply: { text in
+                    if text.isEmpty {
+                        apply(nil)
+                        return nil
+                    }
+                    guard let value = Int32(text), value >= 0, value <= limit else {
+                        return "Введи целое число от 0 до \(limit)."
+                    }
+                    apply(value)
+                    return nil
+                })
+            }
+            rows.link("boosts", "Бусты", profile.boosts.flatMap { "\($0)" } ?? real, {
+                editBoosts("Бусты", "1000", profile.boosts, 1_000_000, { value in
+                    update { $0.boosts = value }
+                })
+            })
+            rows.link("boostLevel", "Уровень канала", profile.boostLevel.flatMap { "\($0)" } ?? real, {
+                editBoosts("Уровень канала", "10", profile.boostLevel, 1000, { value in
+                    update { $0.boostLevel = value }
+                })
+            })
+            rows.link("posts", "Публикации", "\(flashgramChangedPosts(peerId: peerId).count)", { [weak host] in
+                host?.push(flashgramPostsController(context: context, peer: peer))
+            })
+            let ownChannelId = flashgramLocalProfile(host.accountPeerId)?.personalChannelId
+            rows.toggle("inMyProfile", "Показывать в моём профиле", ownChannelId == peerId.toInt64(), { [weak host] value in
+                host?.openOwnPeer { own in
+                    flashgramUpdateLocalProfile(own.id, { profile in
+                        var profile = profile
+                        profile.title = own.compactDisplayTitle
+                        profile.personalChannelId = value ? peerId.toInt64() : nil
+                        return profile
+                    })
+                }
+            })
         }
 
         rows.header("Цвета и фон")
         let editColor: (String, Int32?, Int32, @escaping (Int32?) -> Void) -> Void = { [weak host] title, value, limit, apply in
-            host?.edit(title, "Номер цвета Telegram от 0 до \(limit). Пустое поле вернёт настоящий.", value: value.flatMap { "\($0)" } ?? "", placeholder: "0", limit: 2, apply: { text in
+            host?.edit(title, "Свой цвет вида #FF8A3D или номер цвета Telegram от 0 до \(limit). Пустое поле вернёт настоящий.", value: value.flatMap { flashgramColorText($0) } ?? "", placeholder: "#FF8A3D", limit: 7, apply: { text in
                 if text.isEmpty {
                     apply(nil)
                     return nil
                 }
+                if text.hasPrefix("#") {
+                    guard text.count == 7, let rgb = UInt32(text.dropFirst(), radix: 16) else {
+                        return "Цвет состоит из # и шести знаков, например #FF8A3D."
+                    }
+                    apply(flashgramColorNumber(rgb: rgb))
+                    return nil
+                }
                 guard let color = Int32(text), color >= 0, color <= limit else {
-                    return "Введи номер от 0 до \(limit)."
+                    return "Введи номер от 0 до \(limit) или цвет вида #FF8A3D."
                 }
                 apply(color)
                 return nil
             })
         }
-        rows.link("nameColor", "Цвет имени", profile.nameColor.flatMap { "№\($0)" } ?? real, {
+        rows.link("nameColor", "Цвет имени", profile.nameColor.flatMap { flashgramColorText($0) } ?? real, {
             editColor("Цвет имени", profile.nameColor, 20, { color in
                 update { $0.nameColor = color }
             })
         })
-        rows.link("profileColor", "Цвет профиля", profile.profileColor.flatMap { "№\($0)" } ?? real, {
+        rows.link("profileColor", "Цвет профиля", profile.profileColor.flatMap { flashgramColorText($0) } ?? real, {
             editColor("Цвет профиля", profile.profileColor, 15, { color in
                 update { $0.profileColor = color }
             })
@@ -319,7 +327,7 @@ func flashgramOtherProfilesController(context: AccountContext) -> ViewController
                 host?.push(flashgramProfileEditorController(context: context, peer: peer))
             }
         })
-        rows.text("pickFooter", "Просмотры и реакции поста меняются в самом канале: долгое нажатие на пост → «Локальная статистика».")
+        rows.text("pickFooter", "В карточке канала — подписчики, бусты, публикации и оформление. Просмотры и реакции поста можно менять и в самом канале: долгое нажатие на пост → «Локальная статистика».")
 
         let profiles = flashgramLocalProfiles().filter { $0.peerId != host.accountPeerId }
         if !profiles.isEmpty {

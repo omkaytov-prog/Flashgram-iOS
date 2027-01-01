@@ -27,11 +27,11 @@ public enum StarGift: Equatable, Codable {
             case originalInfo(senderPeerId: EnginePeer.Id?, recipientPeerId: EnginePeer.Id, date: Int32, text: String?, entities: [MessageTextEntity]?)
             public var attributeType: AttributeType { switch self { case .model: return .model; case .pattern: return .pattern; case .backdrop: return .backdrop; case .originalInfo: return .originalInfo } }
         }
-        public enum Owner: Equatable { case peerId(EnginePeer.Id); case name(String); case address(String) }
+        public enum Owner: Equatable, Codable { case peerId(EnginePeer.Id); case name(String); case address(String) }
         public struct Availability: Equatable, Codable { public let issued: Int32; public let total: Int32; public init(issued: Int32, total: Int32) { self.issued = issued; self.total = total } }
-        public let id: Int64; public let giftId: Int64; public let title: String; public let number: Int32; public let slug: String; public let attributes: [Attribute]; public let availability: Availability
+        public let id: Int64; public let giftId: Int64; public let title: String; public let number: Int32; public let slug: String; public let owner: Owner?; public let attributes: [Attribute]; public let availability: Availability
         public let releasedBy: EnginePeer.Id?; public let valueAmount: Int64?; public let valueCurrency: String?; public let valueUsdAmount: Int64?; public let peerColor: PeerCollectibleColor?
-        public init(id: Int64, giftId: Int64, title: String, number: Int32, slug: String, owner: Owner?, attributes: [Attribute], availability: Availability, giftAddress: String?, resellAmounts: [CurrencyAmount]?, resellForTonOnly: Bool, releasedBy: EnginePeer.Id?, valueAmount: Int64?, valueCurrency: String?, valueUsdAmount: Int64?, flags: Flags, themePeerId: EnginePeer.Id?, peerColor: PeerCollectibleColor?, hostPeerId: EnginePeer.Id?, minOfferStars: Int64?, minOfferNanotons: Int64? = nil, feeBps: Int32? = nil, craftChancePermille: Int32?) { self.id = id; self.giftId = giftId; self.title = title; self.number = number; self.slug = slug; self.attributes = attributes; self.availability = availability; self.releasedBy = releasedBy; self.valueAmount = valueAmount; self.valueCurrency = valueCurrency; self.valueUsdAmount = valueUsdAmount; self.peerColor = peerColor }
+        public init(id: Int64, giftId: Int64, title: String, number: Int32, slug: String, owner: Owner?, attributes: [Attribute], availability: Availability, giftAddress: String?, resellAmounts: [CurrencyAmount]?, resellForTonOnly: Bool, releasedBy: EnginePeer.Id?, valueAmount: Int64?, valueCurrency: String?, valueUsdAmount: Int64?, flags: Flags, themePeerId: EnginePeer.Id?, peerColor: PeerCollectibleColor?, hostPeerId: EnginePeer.Id?, minOfferStars: Int64?, minOfferNanotons: Int64? = nil, feeBps: Int32? = nil, craftChancePermille: Int32?) { self.id = id; self.giftId = giftId; self.title = title; self.number = number; self.slug = slug; self.owner = owner; self.attributes = attributes; self.availability = availability; self.releasedBy = releasedBy; self.valueAmount = valueAmount; self.valueCurrency = valueCurrency; self.valueUsdAmount = valueUsdAmount; self.peerColor = peerColor }
     }
     case generic(StarGift.Gift)
     case unique(StarGift.UniqueGift)
@@ -74,10 +74,20 @@ public final class TelegramBusinessLocation: Equatable, Codable {
     public init(address: String, coordinates: Coordinates?) {}
     public static func ==(lhs: TelegramBusinessLocation, rhs: TelegramBusinessLocation) -> Bool { return true }
 }
+public final class TelegramStarPendingRating { public init(rating: TelegramStarRating, timestamp: Int32) {} }
+public enum ChatListFilter { case allChats }
+public struct ChatFolderTitle { public init(text: String, entities: [MessageTextEntity], enableAnimations: Bool) {} }
+public final class TelegramCollectibleItemInfo { public enum Subject: Equatable { case username(String); case phoneNumber(String) }
+    public let purchaseDate: Int32; public let currencyAmount: Int64; public let cryptoCurrencyAmount: Int64
+    public init(subject: Subject, purchaseDate: Int32, currency: String, currencyAmount: Int64, cryptoCurrency: String, cryptoCurrencyAmount: Int64, url: String) { self.purchaseDate = purchaseDate; self.currencyAmount = currencyAmount; self.cryptoCurrencyAmount = cryptoCurrencyAmount } }
+public struct StatsPercentValue {}; public struct PrepaidGiveaway {}
+public struct ChannelBoostStatus { public let level: Int; public let boosts: Int; public let giftBoosts: Int?; public let currentLevelBoosts: Int; public let nextLevelBoosts: Int?; public let premiumAudience: StatsPercentValue?; public let url: String; public let prepaidGiveaways: [PrepaidGiveaway]; public let boostedByMe: Bool
+    public init(level: Int, boosts: Int, giftBoosts: Int?, currentLevelBoosts: Int, nextLevelBoosts: Int?, premiumAudience: StatsPercentValue?, url: String, prepaidGiveaways: [PrepaidGiveaway], boostedByMe: Bool) { self.level = level; self.boosts = boosts; self.giftBoosts = giftBoosts; self.currentLevelBoosts = currentLevelBoosts; self.nextLevelBoosts = nextLevelBoosts; self.premiumAudience = premiumAudience; self.url = url; self.prepaidGiveaways = prepaidGiveaways; self.boostedByMe = boostedByMe } }
 public final class TelegramStarRating { public init(level: Int32, currentLevelStars: Int64, stars: Int64, nextLevelStars: Int64?) {} }
 public final class CachedUserData: CachedPeerData {
     public func withUpdatedBusinessHours(_ businessHours: TelegramBusinessHours?) -> CachedUserData { return self }
     public func withUpdatedBusinessLocation(_ businessLocation: TelegramBusinessLocation?) -> CachedUserData { return self }
+    public func withUpdatedPendingStarRating(_ pendingStarRating: TelegramStarPendingRating?) -> CachedUserData { return self }
     public func withUpdatedStarRating(_ starRating: TelegramStarRating?) -> CachedUserData { return self }
 }
 public struct CachedChannelParticipantsSummary { public func withUpdatedMemberCount(_ memberCount: Int32?) -> CachedChannelParticipantsSummary { return self } }

@@ -8,7 +8,13 @@ public struct ChatListNodePeersFilter: OptionSet { public var rawValue: Int32; p
 public final class PeerSelectionControllerParams { public init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, filter: ChatListNodePeersFilter = [.onlyWriteable], hasFilters: Bool = false, title: String? = nil) {} }
 public protocol PeerSelectionController: ViewController { var peerSelected: ((EnginePeer, Int64?) -> Void)? { get set } }
 public final class TelegramApplicationBindings { public let openUrl: (String) -> Void = { _ in } }
+public enum FlashgramScreen { case transfer(address: String?, openReal: (() -> Void)?); case operation(uid: String); case gift(uid: String) }
+public struct AppConfiguration {}
+public struct StarsSubscriptionConfiguration { public let tonUsdRate: Double = 1.0; public static func with(appConfiguration: AppConfiguration) -> StarsSubscriptionConfiguration { return StarsSubscriptionConfiguration() } }
+public protocol WalletContextStub: AnyObject { var stateValue: WalletStateStub { get } }
+public struct WalletStateStub { public let walletAddress: String? = nil }
 public protocol SharedAccountContext: AnyObject {
+    func makeWalletReceiveScreen(context: AccountContext, address: String) -> ViewController
     var currentPresentationData: Atomic<PresentationData> { get }; var presentationData: Signal<PresentationData, NoError> { get }; var applicationBindings: TelegramApplicationBindings { get }
     func makePeerSelectionController(_ params: PeerSelectionControllerParams) -> PeerSelectionController }
-public protocol AccountContext: AnyObject { var sharedContext: SharedAccountContext { get }; var account: Account { get }; var engine: TelegramEngine { get }; var starsContext: StarsContext? { get }; var tonContext: StarsContext? { get } }
+public protocol AccountContext: AnyObject { var sharedContext: SharedAccountContext { get }; var account: Account { get }; var engine: TelegramEngine { get }; var starsContext: StarsContext? { get }; var tonContext: StarsContext? { get }; var walletContext: WalletContextStub? { get }; var currentAppConfiguration: Atomic<AppConfiguration> { get } }

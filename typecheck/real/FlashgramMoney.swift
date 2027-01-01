@@ -4,6 +4,9 @@ import Display
 import SwiftSignalKit
 import AccountContext
 import TelegramCore
+import LocalizedPeerData
+import QrCodeUI
+import WalletContext
 
 // Flashgram: the balances shown instead of the real ones, with a history. Nothing can be paid with them.
 
@@ -29,27 +32,44 @@ private func flashgramReloadBalance(context: AccountContext, ton: Bool) {
     }
 }
 
+/// Changes the local balance; false when it would become less than zero.
+private func flashgramChangeBalance(context: AccountContext, ton: Bool, by amount: Int64) -> Bool {
+    let accountPeerId = context.account.peerId
+    let updated = (flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) ?? 0) + amount
+    guard updated >= 0 else {
+        return false
+    }
+    flashgramEnableLocalGifts()
+    flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: ton, value: updated)
+    flashgramReloadBalance(context: context, ton: ton)
+    return true
+}
+
+private func flashgramSignedAmountText(_ amount: Int64, ton: Bool) -> String {
+    return (amount > 0 ? "+" : "") + flashgramAmountText(amount, ton: ton)
+}
+
 private func flashgramAddBalanceRows(context: AccountContext, host: FlashgramMenuHost, rows: FlashgramMenuRows, ton: Bool) {
     let accountPeerId = context.account.peerId
     let id = ton ? "gram" : "stars"
     let name = ton ? "GRAM" : "звёзд"
     let kind: FlashgramOperation.Kind = ton ? .gram : .stars
-    let balance = flashgramLocalBalance(ton: ton)
+    let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton)
 
     rows.header(ton ? "GRAM" : "Звёзды")
     rows.link("\(id)Balance", "Баланс \(name)", balance.flatMap { flashgramAmountText($0, ton: ton) } ?? "настоящий", { [weak host] in
         host?.edit("Баланс \(name)", ton ? "До 9 знаков после запятой. Пустое поле вернёт настоящий баланс." : "Целое число. Пустое поле вернёт настоящий баланс.", value: balance.flatMap { ton ? flashgramGramText($0) : "\($0)" } ?? "", placeholder: ton ? "1,5" : "100000", limit: 24, apply: { text in
             if text.isEmpty {
-                flashgramSetLocalBalance(ton: ton, value: nil)
+                flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: ton, value: nil)
                 flashgramReloadBalance(context: context, ton: ton)
                 return nil
             }
             guard let value = flashgramParseAmount(text, ton: ton) else {
                 return ton ? "Введи число, например 1000 или 1,5." : "Введи целое число от нуля."
             }
-            let difference = value - (flashgramLocalBalance(ton: ton) ?? 0)
+            let difference = value - (flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) ?? 0)
             flashgramEnableLocalGifts()
-            flashgramSetLocalBalance(ton: ton, value: value)
+            flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: ton, value: value)
             if difference != 0 {
                 flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: kind, amount: difference, title: difference > 0 ? "Пополнение" : "Списание", date: flashgramNow()))
             }
@@ -57,6 +77,16 @@ private func flashgramAddBalanceRows(context: AccountContext, host: FlashgramMen
             return nil
         })
     })
+    if ton {
+        rows.link("gramAddress", "Адрес кошелька", flashgramStoredWalletAddress(accountPeerId: accountPeerId).flatMap { "\($0.prefix(4))…\($0.suffix(4))" } ?? "настоящий", { [weak host] in
+            if let host {
+                flashgramOpenAddressOptions(context: context, host: host)
+            }
+        })
+        rows.button("gramTransfer", "Перевести GRAM…", { [weak host] in
+            host?.push(flashgramTransferController(context: context, address: nil, openReal: nil))
+        })
+    }
     rows.button("\(id)Add", "Добавить операцию…", { [weak host] in
         host?.edit("Операция \(name)", "Сумма со знаком, затем дата и комментарий по желанию.", value: "", placeholder: ton ? "+1,5 31.12.2026 Подарок" : "+100 31.12.2026 Подарок", apply: { text in
             var words = text.components(separatedBy: " ").filter { !$0.isEmpty }
@@ -73,57 +103,17 @@ private func flashgramAddBalanceRows(context: AccountContext, host: FlashgramMen
                 }
             }
             let amount = sign == "-" ? -magnitude : magnitude
-            let updated = (flashgramLocalBalance(ton: ton) ?? 0) + amount
-            guard updated >= 0 else {
+            guard flashgramChangeBalance(context: context, ton: ton, by: amount) else {
                 return "Баланс не может стать меньше нуля."
             }
-            flashgramEnableLocalGifts()
-            flashgramSetLocalBalance(ton: ton, value: updated)
             flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: kind, amount: amount, title: words.isEmpty ? (amount > 0 ? "Пополнение" : "Списание") : words.joined(separator: " "), date: date))
-            flashgramReloadBalance(context: context, ton: ton)
             return nil
         })
     })
-    for operation in flashgramLoadOperations(accountPeerId: accountPeerId).filter({ $0.kind == kind }) {
+    for operation in flashgramLoadOperations(accountPeerId: accountPeerId).filter({ $0.kind == kind }).sorted(by: { $0.date > $1.date }) {
         let uid = operation.uid
-        let amountText = (operation.amount > 0 ? "+" : "") + flashgramAmountText(operation.amount, ton: ton)
-        rows.link(uid, operation.title, "\(amountText) · \(flashgramDateText(operation.date))", { [weak host] in
-            host?.choose("\(operation.title), \(amountText)", [
-                (title: "Изменить комментарий", isDestructive: false, action: {
-                    host?.edit("Комментарий", "Виден в истории операций.", value: operation.title, placeholder: "Комментарий", apply: { text in
-                        if text.isEmpty {
-                            return "Введи комментарий."
-                        }
-                        flashgramUpdateOperation(uid: uid, { current in
-                            var current = current
-                            current.title = text
-                            return current
-                        })
-                        return nil
-                    })
-                }),
-                (title: "Изменить дату", isDestructive: false, action: {
-                    host?.edit("Дата операции", "Например 31.12.2026 18:30.", value: flashgramDateText(operation.date), placeholder: "31.12.2026 18:30", limit: 32, apply: { text in
-                        guard let date = flashgramParseDate(text) else {
-                            return "Не разобрал дату. Пример: 31.12.2026 18:30."
-                        }
-                        flashgramUpdateOperation(uid: uid, { current in
-                            var current = current
-                            current.date = date
-                            return current
-                        })
-                        return nil
-                    })
-                }),
-                (title: "Отменить и вернуть сумму", isDestructive: true, action: {
-                    host?.run(flashgramUndoOperation(account: context.account, operation: operation), next: { _ in
-                        flashgramReloadBalance(context: context, ton: ton)
-                    })
-                }),
-                (title: "Убрать только запись", isDestructive: false, action: {
-                    flashgramRemoveOperation(uid: uid)
-                })
-            ])
+        rows.link(uid, operation.title, "\(flashgramSignedAmountText(operation.amount, ton: ton)) · \(flashgramDateText(operation.date))", { [weak host] in
+            host?.push(flashgramOperationController(context: context, uid: uid))
         })
     }
 }
@@ -132,8 +122,325 @@ func flashgramMoneyController(context: AccountContext) -> ViewController {
     return flashgramMenuController(context: context, title: "Деньги", rows: { host, rows in
         flashgramAddBalanceRows(context: context, host: host, rows: rows, ton: false)
         flashgramAddBalanceRows(context: context, host: host, rows: rows, ton: true)
-        rows.text("footer", "Меняется только показ баланса на этом устройстве. Настоящие звёзды и GRAM не меняются, оплатить локальным балансом ничего нельзя.")
+        rows.text("footer", "Меняется только показ на этом устройстве. Настоящие звёзды, GRAM и адрес кошелька не меняются, оплатить локальным балансом ничего нельзя.")
     })
+}
+
+// MARK: - Address
+
+/// Asks for a wallet address: typed, or from a QR code.
+private func flashgramScanAddress(context: AccountContext, host: FlashgramMenuHost, completion: @escaping (String) -> Void) {
+    let scanner = QrCodeScanScreen(context: context, subject: .customValidated(info: "Наведи камеру на QR-код кошелька", validate: { value in
+        return WalletContext.transferAddress(from: value) != nil
+    }))
+    scanner.completion = { [weak scanner] value in
+        guard let value, let address = WalletContext.transferAddress(from: value, preserveBounce: true) else {
+            return
+        }
+        Queue.mainQueue().after(0.15) {
+            scanner?.dismiss()
+            completion(address)
+        }
+    }
+    host.push(scanner)
+}
+
+private func flashgramOpenAddressOptions(context: AccountContext, host: FlashgramMenuHost) {
+    let accountPeerId = context.account.peerId
+    let stored = flashgramStoredWalletAddress(accountPeerId: accountPeerId)
+    let apply: (String?) -> Void = { address in
+        if address != nil {
+            flashgramEnableLocalGifts()
+        }
+        flashgramSetWalletAddress(accountPeerId: accountPeerId, address: address)
+    }
+    var options: [(title: String, isDestructive: Bool, action: () -> Void)] = [
+        (title: "Ввести адрес", isDestructive: false, action: { [weak host] in
+            host?.edit("Адрес на карточке", "Адрес GRAM целиком, без имени .ton. Пустое поле вернёт настоящий.", value: stored ?? "", placeholder: "UQ…", limit: 200, apply: { text in
+                if text.isEmpty {
+                    apply(nil)
+                    return nil
+                }
+                guard let address = WalletContext.transferAddress(from: text, preserveBounce: true) else {
+                    return "Это не адрес GRAM. Он начинается с UQ или EQ, в нём 48 знаков."
+                }
+                apply(address)
+                return nil
+            })
+        }),
+        (title: "Сканировать QR-код", isDestructive: false, action: { [weak host] in
+            if let host {
+                flashgramScanAddress(context: context, host: host, completion: apply)
+            }
+        })
+    ]
+    if let stored {
+        options.append((title: "Показать QR-код", isDestructive: false, action: { [weak host] in
+            host?.push(context.sharedContext.makeWalletReceiveScreen(context: context, address: stored))
+        }))
+        options.append((title: "Вернуть настоящий", isDestructive: true, action: {
+            apply(nil)
+        }))
+    }
+    host.choose("Адрес видно на карточке кошелька и в её QR-коде только на этом устройстве. Покупка GRAM на такой QR-код отключена. Не давай этот адрес для настоящих переводов: деньги придут его владельцу, а не тебе.", options)
+}
+
+// MARK: - Transfer
+
+private struct FlashgramTransferForm {
+    var peer: EnginePeer?
+    var address: String?
+    var amount: Int64?
+    var comment: String = ""
+}
+
+/// A transfer of the balance shown on this device: it changes that balance and the history, nothing is sent.
+func flashgramTransferController(context: AccountContext, address: String?, openReal: (() -> Void)?) -> ViewController {
+    let accountPeerId = context.account.peerId
+    let form = Atomic<FlashgramTransferForm>(value: FlashgramTransferForm(address: address.flatMap { WalletContext.transferAddress(from: $0, preserveBounce: true) ?? $0 }))
+
+    return flashgramMenuController(context: context, title: "Перевод GRAM", rows: { host, rows in
+        let value = form.with { $0 }
+        let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: true)
+        let change: (@escaping (inout FlashgramTransferForm) -> Void) -> Void = { [weak host] f in
+            let _ = form.modify { form in
+                var form = form
+                f(&form)
+                return form
+            }
+            host?.refresh()
+        }
+
+        rows.header("Кому")
+        rows.link("recipient", "Получатель", value.peer?.compactDisplayTitle ?? value.address.flatMap { "\($0.prefix(4))…\($0.suffix(4))" } ?? "выбрать", { [weak host] in
+            host?.choose("Кому перевести", [
+                (title: "Человек…", isDestructive: false, action: {
+                    host?.pickPeer("Кому перевести", filter: [.onlyPrivateChats]) { peer in
+                        guard peer.id != accountPeerId else {
+                            host?.message("Выбери другого человека.")
+                            return
+                        }
+                        change {
+                            $0.peer = peer
+                            $0.address = nil
+                        }
+                    }
+                }),
+                (title: "Адрес кошелька…", isDestructive: false, action: {
+                    host?.edit("Адрес кошелька", "Адрес GRAM целиком.", value: value.address ?? "", placeholder: "UQ…", limit: 200, apply: { text in
+                        guard let address = WalletContext.transferAddress(from: text, preserveBounce: true) else {
+                            return "Это не адрес GRAM. Он начинается с UQ или EQ, в нём 48 знаков."
+                        }
+                        change {
+                            $0.peer = nil
+                            $0.address = address
+                        }
+                        return nil
+                    })
+                }),
+                (title: "Сканировать QR-код", isDestructive: false, action: {
+                    if let host {
+                        flashgramScanAddress(context: context, host: host, completion: { address in
+                            change {
+                                $0.peer = nil
+                                $0.address = address
+                            }
+                        })
+                    }
+                })
+            ])
+        })
+
+        rows.header("Перевод")
+        rows.link("amount", "Сумма", value.amount.flatMap { "\(flashgramGramText($0)) GRAM" } ?? "указать", { [weak host] in
+            host?.edit("Сумма в GRAM", "На локальном балансе \(flashgramGramText(balance ?? 0)) GRAM.", value: value.amount.flatMap { flashgramGramText($0) } ?? "", placeholder: "1,5", limit: 24, apply: { text in
+                guard let amount = flashgramParseGram(text), amount > 0 else {
+                    return "Введи сумму больше нуля, например 1,5."
+                }
+                change { $0.amount = amount }
+                return nil
+            })
+        })
+        rows.link("comment", "Комментарий", value.comment.isEmpty ? "нет" : value.comment, { [weak host] in
+            host?.edit("Комментарий", "Виден только в твоей истории.", value: value.comment, placeholder: "Комментарий", limit: 120, apply: { text in
+                change { $0.comment = text }
+                return nil
+            })
+        })
+        rows.text("balance", balance.flatMap { "Локальный баланс: \(flashgramGramText($0)) GRAM." } ?? "Локальный баланс не задан. Укажи его в разделе «Деньги».")
+
+        rows.header("Готово")
+        rows.button("submit", "Перевести", { [weak host] in
+            let value = form.with { $0 }
+            guard let recipient = value.peer?.compactDisplayTitle ?? value.address else {
+                host?.message("Выбери, кому перевести.")
+                return
+            }
+            guard let amount = value.amount else {
+                host?.message("Укажи сумму.")
+                return
+            }
+            guard let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: true), balance >= amount else {
+                host?.message("Не хватает локального баланса: нужно \(flashgramGramText(amount)) GRAM, есть \(flashgramGramText(flashgramLocalBalance(accountPeerId: accountPeerId, ton: true) ?? 0)) GRAM.")
+                return
+            }
+            host?.confirm("Перевести \(flashgramGramText(amount)) GRAM на этом устройстве?\n\nПолучатель: \(recipient)\n\nНастоящего перевода не будет, получатель ничего не увидит.", "Перевести", {
+                guard flashgramChangeBalance(context: context, ton: true, by: -amount) else {
+                    return
+                }
+                let operation = FlashgramOperation(accountPeerId: accountPeerId, kind: .gram, amount: -amount, title: value.peer.flatMap { "Перевод: \($0.compactDisplayTitle)" } ?? "Перевод на адрес", date: flashgramNow(), peerId: value.peer?.id, address: value.address, comment: value.comment.isEmpty ? nil : value.comment)
+                flashgramAddOperation(operation)
+                change { $0 = FlashgramTransferForm() }
+                host?.push(flashgramOperationController(context: context, uid: operation.uid))
+            })
+        })
+        rows.text("footer", "Это визуальный перевод с локального баланса. В блокчейн и в чат ничего не уходит.")
+
+        if let openReal {
+            rows.header("Настоящий кошелёк")
+            rows.button("real", "Настоящий перевод…", { [weak host] in
+                host?.close(then: openReal)
+            })
+            rows.text("realFooter", "Откроется обычный перевод Telegram с настоящего баланса.")
+        }
+    })
+}
+
+/// A local operation with its details, every one of which can be changed.
+func flashgramOperationController(context: AccountContext, uid: String) -> ViewController {
+    let accountPeerId = context.account.peerId
+    let peers = Atomic<[EnginePeer.Id: String]>(value: [:])
+
+    return flashgramMenuController(context: context, title: "Операция", rows: { host, rows in
+        guard let operation = flashgramLoadOperations(accountPeerId: accountPeerId).first(where: { $0.uid == uid }) else {
+            rows.text("gone", "Этой операции больше нет.")
+            return
+        }
+        let ton = operation.kind == .gram
+        let update: (@escaping (inout FlashgramOperation) -> Void) -> Void = { f in
+            flashgramUpdateOperation(uid: uid, { current in
+                var current = current
+                f(&current)
+                return current
+            })
+        }
+
+        rows.header("Детали")
+        rows.link("amount", "Сумма", flashgramSignedAmountText(operation.amount, ton: ton), { [weak host] in
+            host?.edit("Сумма", "Со знаком. Локальный баланс изменится на разницу.", value: (operation.amount > 0 ? "+" : "") + (ton ? flashgramGramText(operation.amount) : "\(operation.amount)"), placeholder: ton ? "-1,5" : "-100", limit: 24, apply: { text in
+                let isNegative = text.hasPrefix("-")
+                let digits = isNegative || text.hasPrefix("+") ? String(text.dropFirst()) : text
+                guard let magnitude = flashgramParseAmount(digits, ton: ton), magnitude > 0 else {
+                    return ton ? "Введи сумму, например +1,5 или -2." : "Введи сумму, например +100 или -25."
+                }
+                let amount = isNegative ? -magnitude : magnitude
+                guard flashgramChangeBalance(context: context, ton: ton, by: amount - operation.amount) else {
+                    return "Баланс не может стать меньше нуля."
+                }
+                update { $0.amount = amount }
+                return nil
+            })
+        })
+        rows.link("date", "Дата", flashgramDateText(operation.date), { [weak host] in
+            host?.edit("Дата операции", "Например 31.12.2026 18:30.", value: flashgramDateText(operation.date), placeholder: "31.12.2026 18:30", limit: 32, apply: { text in
+                guard let date = flashgramParseDate(text) else {
+                    return "Не разобрал дату. Пример: 31.12.2026 18:30."
+                }
+                update { $0.date = date }
+                return nil
+            })
+        })
+        rows.link("title", "Название", operation.title, { [weak host] in
+            host?.edit("Название", "Видно в истории операций.", value: operation.title, placeholder: "Пополнение", apply: { text in
+                if text.isEmpty {
+                    return "Введи название."
+                }
+                update { $0.title = text }
+                return nil
+            })
+        })
+        if ton {
+            var partner = "не указан"
+            if let peerId = operation.peerId.flatMap({ EnginePeer.Id($0) }) {
+                if let name = peers.with({ $0[peerId] }) {
+                    partner = name
+                } else {
+                    partner = "…"
+                    host.run(context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId)), next: { [weak host] peer in
+                        let _ = peers.modify { names in
+                            var names = names
+                            names[peerId] = peer?.compactDisplayTitle ?? "профиль недоступен"
+                            return names
+                        }
+                        host?.refresh()
+                    })
+                }
+            } else if let address = operation.address {
+                partner = "\(address.prefix(4))…\(address.suffix(4))"
+            }
+            rows.link("partner", operation.amount < 0 ? "Кому" : "От кого", partner, { [weak host] in
+                host?.choose(operation.address ?? partner, [
+                    (title: "Человек…", isDestructive: false, action: {
+                        host?.pickPeer("С кем перевод", filter: [.onlyPrivateChats]) { peer in
+                            update {
+                                $0.peerId = peer.id.toInt64()
+                                $0.address = nil
+                            }
+                        }
+                    }),
+                    (title: "Адрес кошелька…", isDestructive: false, action: {
+                        host?.edit("Адрес кошелька", "Адрес GRAM целиком.", value: operation.address ?? "", placeholder: "UQ…", limit: 200, apply: { text in
+                            guard let address = WalletContext.transferAddress(from: text, preserveBounce: true) else {
+                                return "Это не адрес GRAM. Он начинается с UQ или EQ, в нём 48 знаков."
+                            }
+                            update {
+                                $0.peerId = nil
+                                $0.address = address
+                            }
+                            return nil
+                        })
+                    }),
+                    (title: "Не указывать", isDestructive: false, action: {
+                        update {
+                            $0.peerId = nil
+                            $0.address = nil
+                        }
+                    })
+                ])
+            })
+            rows.link("comment", "Комментарий", operation.comment ?? "нет", { [weak host] in
+                host?.edit("Комментарий", "Пустое поле уберёт комментарий.", value: operation.comment ?? "", placeholder: "Комментарий", limit: 120, apply: { text in
+                    update { $0.comment = text.isEmpty ? nil : text }
+                    return nil
+                })
+            })
+        }
+        rows.text("footer", "Локальная запись на этом устройстве. Это не подтверждение настоящего перевода.")
+
+        rows.header("Действия")
+        rows.destructive("undo", "Отменить и вернуть сумму", { [weak host] in
+            host?.run(flashgramUndoOperation(account: context.account, operation: operation), next: { _ in
+                flashgramReloadBalance(context: context, ton: ton)
+                host?.close()
+            })
+        })
+        rows.button("remove", "Убрать только запись", { [weak host] in
+            flashgramRemoveOperation(uid: uid)
+            host?.close()
+        })
+    })
+}
+
+/// The Flashgram screens that Telegram's own screens open.
+public func flashgramScreen(context: AccountContext, screen: FlashgramScreen) -> ViewController {
+    switch screen {
+    case let .transfer(address, openReal):
+        return flashgramTransferController(context: context, address: address, openReal: openReal)
+    case let .operation(uid):
+        return flashgramOperationController(context: context, uid: uid)
+    case let .gift(uid):
+        return flashgramGiftController(context: context, uid: uid)
+    }
 }
 
 // MARK: - Posts

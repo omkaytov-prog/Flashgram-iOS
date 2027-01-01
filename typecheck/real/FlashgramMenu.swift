@@ -20,6 +20,8 @@ struct FlashgramMenuRow {
         case link(String)
         case button
         case destructive
+        case check(Bool)
+        case movable(isRevealed: Bool)
     }
 
     let id: String
@@ -63,6 +65,28 @@ final class FlashgramMenuRows {
     func destructive(_ id: String, _ title: String, _ action: @escaping () -> Void) {
         self.add(id, .destructive, title, action: action)
     }
+
+    func check(_ id: String, _ title: String, _ value: Bool, _ action: @escaping () -> Void) {
+        self.add(id, .check(value), title, action: action)
+    }
+
+    /// Rows the user drags into an order and deletes; `removed` also gets the tap on Delete.
+    func movable(_ host: FlashgramMenuHost, _ items: [(id: String, title: String)], moved: @escaping ([String]) -> Void, removed: @escaping (String) -> Void) {
+        var items = items
+        if let order = host.order {
+            var places: [String: Int] = [:]
+            for (index, id) in order.enumerated() {
+                places[id] = index
+            }
+            items.sort(by: { (places[$0.id] ?? Int.max) < (places[$1.id] ?? Int.max) })
+        }
+        host.moved = moved
+        for item in items {
+            self.add(item.id, .movable(isRevealed: host.revealedId == item.id), item.title, action: {
+                removed(item.id)
+            })
+        }
+    }
 }
 
 private struct FlashgramMenuEntry: ItemListNodeEntry {
@@ -104,6 +128,18 @@ private struct FlashgramMenuEntry: ItemListNodeEntry {
             return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: row.title, kind: row.kind == .destructive ? .destructive : .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
                 row.action()
             })
+        case let .check(value):
+            return ItemListCheckboxItem(presentationData: presentationData, systemStyle: .glass, title: row.title, style: .left, checked: value, zeroSeparatorInsets: false, sectionId: self.section, action: {
+                row.action()
+            })
+        case let .movable(isRevealed):
+            // The row of the folder list: it has both the handle to drag and the button to delete.
+            let host = arguments as! FlashgramMenuHost
+            return ChatListFilterPresetListItem(context: host.context, presentationData: presentationData, systemStyle: .glass, preset: .allChats, title: ChatFolderTitle(text: row.title, entities: [], enableAnimations: false), label: "", tagColor: nil, editing: ChatListFilterPresetListItemEditing(editable: true, editing: true, revealed: isRevealed), canBeReordered: true, canBeDeleted: true, isAllChats: false, isDisabled: false, sectionId: self.section, action: {}, setItemWithRevealedOptions: { [weak host] value, _ in
+                host?.setRevealed(row.id, value != nil)
+            }, remove: {
+                row.action()
+            })
         }
     }
 }
@@ -115,6 +151,10 @@ final class FlashgramMenuHost {
     fileprivate let refreshPromise = ValuePromise<Int>(0, ignoreRepeated: false)
     private let disposable = MetaDisposable()
     private(set) var status: String = ""
+    // The order of the movable rows while one is dragged, and the one that shows its Delete button.
+    fileprivate(set) var order: [String]?
+    fileprivate(set) var revealedId: String?
+    fileprivate var moved: (([String]) -> Void)?
 
     init(context: AccountContext) {
         self.context = context
@@ -130,6 +170,45 @@ final class FlashgramMenuHost {
 
     func refresh() {
         self.refreshPromise.set(0)
+    }
+
+    fileprivate func setRevealed(_ id: String, _ value: Bool) {
+        if value {
+            self.revealedId = id
+        } else if self.revealedId == id {
+            self.revealedId = nil
+        } else {
+            return
+        }
+        self.refresh()
+    }
+
+    fileprivate func move(from fromIndex: Int, to toIndex: Int, in entries: [FlashgramMenuEntry]) -> Bool {
+        guard fromIndex < entries.count, toIndex < entries.count, case .movable = entries[fromIndex].row.kind else {
+            return false
+        }
+        let current = entries.compactMap { entry -> String? in
+            if case .movable = entry.row.kind {
+                return entry.row.id
+            }
+            return nil
+        }
+        let order = flashgramMovedOrder(current, id: entries[fromIndex].row.id, to: entries[toIndex].row.id, isDown: fromIndex < toIndex)
+        if order == current {
+            return false
+        }
+        self.order = order
+        self.refresh()
+        return true
+    }
+
+    fileprivate func finishMoving() {
+        guard let order = self.order else {
+            return
+        }
+        self.order = nil
+        self.moved?(order)
+        self.refresh()
     }
 
     func setStatus(_ status: String) {
@@ -152,6 +231,12 @@ final class FlashgramMenuHost {
 
     func close() {
         self.controller?.dismiss()
+    }
+
+    /// Closes the screen, then does something on the one under it.
+    func close(then action: @escaping () -> Void) {
+        self.close()
+        Queue.mainQueue().after(0.6, action)
     }
 
     func message(_ text: String) {
@@ -271,7 +356,28 @@ func flashgramMenuController(context: AccountContext, title: String, rows: @esca
     }
     let controller = ItemListController(context: context, state: signal)
     host.controller = controller
+    controller.setReorderEntry({ (fromIndex: Int, toIndex: Int, entries: [FlashgramMenuEntry]) -> Signal<Bool, NoError> in
+        return .single(host.move(from: fromIndex, to: toIndex, in: entries))
+    })
+    controller.setReorderCompleted({ (_: [FlashgramMenuEntry]) -> Void in
+        host.finishMoving()
+    })
     return controller
+}
+
+/// The order after `id` is dragged to the place of `target`; a target that is not in the order is above or below all.
+func flashgramMovedOrder(_ order: [String], id: String, to target: String, isDown: Bool) -> [String] {
+    var order = order
+    guard let index = order.firstIndex(of: id) else {
+        return order
+    }
+    order.remove(at: index)
+    if let targetIndex = order.firstIndex(of: target) {
+        order.insert(id, at: isDown ? targetIndex + 1 : targetIndex)
+    } else {
+        order.insert(id, at: isDown ? order.count : 0)
+    }
+    return order
 }
 
 // MARK: - Texts

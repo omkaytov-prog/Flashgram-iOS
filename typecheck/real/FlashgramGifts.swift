@@ -5,6 +5,7 @@ import SwiftSignalKit
 import AccountContext
 import TelegramCore
 import LocalizedPeerData
+import WalletContext
 
 // Flashgram: local gifts and collectibles. They exist only on this device: nothing is bought, paid or sent.
 
@@ -29,7 +30,7 @@ func flashgramGiftTitle(_ gift: StarGift) -> String {
 }
 
 func flashgramEnableLocalGifts() {
-    UserDefaults.standard.set(true, forKey: FlashgramSettings.localGiftsEnabledKey)
+    flashgramSetLocalGiftsEnabled(true)
 }
 
 private func flashgramAttributeName(_ attribute: StarGift.UniqueGift.Attribute) -> String {
@@ -165,7 +166,17 @@ private struct FlashgramGiftForm {
     var dateText: String = ""
     var quantity: Int = 1
     var interval: Int32 = 0
-    var takesStars: Bool = false
+    var price: Price = .none
+    /// The wallet that owns the NFT instead of the recipient: an address or a .ton name.
+    var ownerAddress: String = ""
+
+    enum Price {
+        case none
+        /// What the gifts cost in the catalogue.
+        case catalogue
+        case stars(Int64)
+        case gram(Int64)
+    }
 
     func attribute(_ type: StarGift.UniqueGift.Attribute.AttributeType) -> StarGift.UniqueGift.Attribute? {
         return self.attributes.first(where: { $0.attributeType == type })
@@ -370,11 +381,58 @@ func flashgramGiftFormController(context: AccountContext, owner: EnginePeer?) ->
                 return nil
             })
         })
-        if value.kind == .generic {
-            rows.toggle("takesStars", "Списать локальные звёзды", value.takesStars, { takesStars in
-                change { $0.takesStars = takesStars }
+        if value.kind != .generic {
+            rows.link("owner", "Владелец NFT", value.ownerAddress.isEmpty ? "получатель" : value.ownerAddress, { [weak host] in
+                host?.edit("Владелец NFT", "Адрес кошелька или имя вроде duck.ton. Пустое поле — получатель.", value: value.ownerAddress, placeholder: "duck.ton", limit: 200, apply: { text in
+                    if !text.isEmpty && flashgramNftOwner(text) == nil {
+                        return "Укажи адрес кошелька или имя, которое заканчивается на .ton."
+                    }
+                    change { $0.ownerAddress = text }
+                    return nil
+                })
             })
         }
+        let priceText: String
+        switch value.price {
+        case .none:
+            priceText = "ничего"
+        case .catalogue:
+            priceText = "цену подарка"
+        case let .stars(amount):
+            priceText = "\(amount) ⭐"
+        case let .gram(amount):
+            priceText = "\(flashgramGramText(amount)) GRAM"
+        }
+        rows.link("price", "Списать с баланса", priceText, { [weak host] in
+            var options: [(title: String, isDestructive: Bool, action: () -> Void)] = []
+            if value.kind == .generic {
+                options.append((title: "Цену подарка в звёздах", isDestructive: false, action: {
+                    change { $0.price = .catalogue }
+                }))
+            }
+            options.append((title: "Сумму в звёздах…", isDestructive: false, action: {
+                host?.edit("Сумма в звёздах", "За все подарки вместе.", value: "", placeholder: "100", limit: 12, apply: { text in
+                    guard let amount = Int64(text), amount > 0 else {
+                        return "Введи целое число больше нуля."
+                    }
+                    change { $0.price = .stars(amount) }
+                    return nil
+                })
+            }))
+            options.append((title: "Сумму в GRAM…", isDestructive: false, action: {
+                host?.edit("Сумма в GRAM", "За все подарки вместе.", value: "", placeholder: "1,5", limit: 24, apply: { text in
+                    guard let amount = flashgramParseGram(text), amount > 0 else {
+                        return "Введи сумму больше нуля, например 1,5."
+                    }
+                    change { $0.price = .gram(amount) }
+                    return nil
+                })
+            }))
+            options.append((title: "Ничего не списывать", isDestructive: false, action: {
+                change { $0.price = .none }
+            }))
+            host?.choose("Списать с локального баланса", options)
+        })
 
         rows.header("Готово")
         rows.button("submit", isOwn ? "Добавить в профиль" : "Отправить", { [weak host] in
@@ -401,28 +459,36 @@ func flashgramGiftFormController(context: AccountContext, owner: EnginePeer?) ->
                     }
                 }
             }
+            if let owner = flashgramNftOwner(form.ownerAddress) {
+                gifts = gifts.map { flashgramGift($0, ownedBy: owner) }
+            }
             guard let firstGift = gifts.first else {
                 host?.message("Сначала выбери подарок.")
                 return
             }
             let operationId = UUID().uuidString
             let title = gifts.count == 1 ? flashgramGiftTitle(firstGift) : "\(flashgramGiftTitle(firstGift)) ×\(gifts.count)"
-            var amount: Int64 = 0
-            if form.kind == .generic, form.takesStars, let gift = form.gift {
-                let price = gift.price * Int64(form.quantity)
-                guard let balance = flashgramLocalBalance(ton: false) else {
-                    host?.message("Сначала задай локальный баланс звёзд в разделе «Деньги».")
-                    return
+            var price: Int64 = 0
+            var isGram = false
+            switch form.price {
+            case .none:
+                break
+            case .catalogue:
+                if form.kind == .generic, let gift = form.gift {
+                    price = gift.price * Int64(form.quantity)
                 }
-                guard balance >= price else {
-                    host?.message("Не хватает локальных звёзд: нужно \(price), на балансе \(balance).")
-                    return
-                }
-                amount = -price
-                flashgramSetLocalBalance(ton: false, value: balance - price)
+            case let .stars(amount):
+                price = amount
+            case let .gram(amount):
+                price = amount
+                isGram = true
+            }
+            if let problem = flashgramSpend(context: context, amount: price, ton: isGram) {
+                host?.message(problem)
+                return
             }
             flashgramEnableLocalGifts()
-            flashgramAddOperation(FlashgramOperation(uid: operationId, accountPeerId: accountPeerId, kind: .gifts, amount: amount, title: "\(title) → \(recipient.id == accountPeerId ? "мне" : recipient.compactDisplayTitle)", date: now))
+            flashgramAddOperation(FlashgramOperation(uid: operationId, accountPeerId: accountPeerId, kind: isGram ? .gram : .gifts, amount: -price, title: "\(title) → \(recipient.id == accountPeerId ? "мне" : recipient.compactDisplayTitle)", date: now))
             var deliveries: [Signal<Void, NoError>] = []
             var scheduled: [FlashgramGiftDelivery] = []
             for (index, gift) in gifts.enumerated() {
@@ -436,9 +502,6 @@ func flashgramGiftFormController(context: AccountContext, owner: EnginePeer?) ->
             }
             if !scheduled.isEmpty {
                 flashgramScheduleGifts(scheduled)
-            }
-            if amount != 0 {
-                context.starsContext?.load(force: true)
             }
             let finish: () -> Void = {
                 if scheduled.isEmpty {
@@ -467,7 +530,7 @@ func flashgramGiftFormController(context: AccountContext, owner: EnginePeer?) ->
 // MARK: - Copying a collection
 
 /// The public gifts of a profile, loaded to the end; an error text when they could not all be loaded.
-private func flashgramLoadCollection(context: AccountContext, peerId: EnginePeer.Id, progress: @escaping (Int, Int) -> Void) -> Signal<(gifts: [ProfileGiftsContext.State.StarGift], problem: String?), NoError> {
+private func flashgramLoadCollection(context: AccountContext, peerId: EnginePeer.Id, isOwn: Bool = false, progress: @escaping (Int, Int) -> Void) -> Signal<(gifts: [ProfileGiftsContext.State.StarGift], problem: String?), NoError> {
     return Signal { subscriber in
         let source = ProfileGiftsContext(account: context.account, peerId: peerId, filter: .All)
         var expectedCount = 0
@@ -482,7 +545,8 @@ private func flashgramLoadCollection(context: AccountContext, peerId: EnginePeer
             guard !isFinished else {
                 return
             }
-            expectedCount = max(expectedCount, Int(state.count ?? 0))
+            // In the own collection the count follows what is hidden or added here, so it proves nothing.
+            expectedCount = isOwn ? 0 : max(expectedCount, Int(state.count ?? 0))
             guard case let .ready(canLoadMore, _) = state.dataState else {
                 return
             }
@@ -491,7 +555,7 @@ private func flashgramLoadCollection(context: AccountContext, peerId: EnginePeer
             } else if canLoadMore {
                 progress(state.gifts.count, expectedCount)
                 source.loadMore()
-            } else if state.gifts.isEmpty {
+            } else if state.gifts.isEmpty && !isOwn {
                 finish([], "Публичных подарков нет, или они не загрузились. Ничего не добавлено.")
             } else if state.gifts.count < expectedCount {
                 finish([], "Коллекция загрузилась не полностью. Попробуй ещё раз, ничего не добавлено.")
@@ -539,51 +603,241 @@ private func flashgramCopyCollection(context: AccountContext, host: FlashgramMen
     }
 }
 
+// MARK: - Owners and prices
+
+/// The owner of a collectible from a wallet address or a name such as duck.ton; nil when the text is neither.
+func flashgramNftOwner(_ text: String) -> StarGift.UniqueGift.Owner? {
+    let name = text.lowercased()
+    if name.range(of: "^[a-z0-9-]+(\\.[a-z0-9-]+)*\\.ton$", options: .regularExpression) != nil {
+        return .name(name)
+    }
+    return WalletContext.transferAddress(from: text, preserveBounce: true).flatMap { .address($0) }
+}
+
+private func flashgramGift(_ gift: StarGift, ownedBy owner: StarGift.UniqueGift.Owner) -> StarGift {
+    if case let .unique(unique) = gift {
+        return .unique(flashgramLocalCopy(of: unique, owner: owner))
+    }
+    return gift
+}
+
+private func flashgramOwnerText(_ gift: StarGift.UniqueGift) -> String {
+    switch gift.owner {
+    case let .name(name):
+        return name
+    case let .address(address):
+        return "\(address.prefix(4))…\(address.suffix(4))"
+    default:
+        return "профиль"
+    }
+}
+
+/// Takes the sum from the local balance; what is wrong when it cannot.
+private func flashgramSpend(context: AccountContext, amount: Int64, ton: Bool) -> String? {
+    if amount == 0 {
+        return nil
+    }
+    let accountPeerId = context.account.peerId
+    let text: (Int64) -> String = { ton ? "\(flashgramGramText($0)) GRAM" : "\($0) ⭐" }
+    guard let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) else {
+        return "Сначала задай локальный баланс \(ton ? "GRAM" : "звёзд") в разделе «Деньги»."
+    }
+    guard balance >= amount else {
+        return "Не хватает локального баланса: нужно \(text(amount)), есть \(text(balance))."
+    }
+    flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: ton, value: balance - amount)
+    if ton {
+        context.tonContext?.load(force: true)
+    } else {
+        context.starsContext?.load(force: true)
+    }
+    return nil
+}
+
 // MARK: - Gifts of a profile
+
+private enum FlashgramGiftFilter: CaseIterable {
+    case all
+    case generic
+    case nft
+    case pinned
+    case hidden
+
+    var title: String {
+        switch self {
+        case .all:
+            return "все"
+        case .generic:
+            return "обычные"
+        case .nft:
+            return "только NFT"
+        case .pinned:
+            return "закреплённые"
+        case .hidden:
+            return "скрытые"
+        }
+    }
+
+    func contains(_ gift: FlashgramProfileGift) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .generic:
+            if case .generic = gift.gift {
+                return true
+            }
+            return false
+        case .nft:
+            if case .unique = gift.gift {
+                return true
+            }
+            return false
+        case .pinned:
+            return gift.isPinned
+        case .hidden:
+            return gift.isHidden
+        }
+    }
+}
+
+private struct FlashgramGiftListState {
+    var filter: FlashgramGiftFilter = .all
+    /// The ticked gifts, nil when none are being chosen.
+    var selection: [String]?
+}
+
+private func flashgramGiftRowTitle(_ gift: FlashgramProfileGift) -> String {
+    return (gift.isPinned ? "📌 " : "") + (gift.isHidden ? "🚫 " : "") + flashgramGiftTitle(gift.gift)
+}
+
+/// The gifts as the profile shows them: the pinned ones first.
+private func flashgramShownGifts(accountPeerId: EnginePeer.Id, ownerPeerId: EnginePeer.Id) -> [FlashgramProfileGift] {
+    let gifts = flashgramLoadProfileGifts(accountPeerId: accountPeerId, ownerPeerId: ownerPeerId)
+    return gifts.filter { $0.isPinned } + gifts.filter { !$0.isPinned }
+}
 
 func flashgramGiftListController(context: AccountContext, owner: EnginePeer) -> ViewController {
     let accountPeerId = context.account.peerId
     let isOwn = owner.id == accountPeerId
+    let state = Atomic<FlashgramGiftListState>(value: FlashgramGiftListState())
 
     return flashgramMenuController(context: context, title: isOwn ? "Мои подарки" : "Подарки профиля", rows: { host, rows in
-        let gifts = flashgramLoadProfileGifts(accountPeerId: accountPeerId, ownerPeerId: owner.id)
-
-        rows.header("Добавить")
-        rows.button("add", isOwn ? "Добавить себе…" : "Отправить подарок…", { [weak host] in
-            host?.push(flashgramGiftFormController(context: context, owner: owner))
-        })
-        rows.button("copy", "Скопировать коллекцию…", { [weak host] in
-            if let host {
-                flashgramCopyCollection(context: context, host: host, owner: owner)
+        let value = state.with { $0 }
+        let change: (@escaping (inout FlashgramGiftListState) -> Void) -> Void = { [weak host] f in
+            let _ = state.modify { state in
+                var state = state
+                f(&state)
+                return state
             }
-        })
-        if !host.status.isEmpty {
-            rows.text("status", host.status)
+            host?.refresh()
         }
-        if isOwn {
-            rows.toggle("hideReal", "Скрыть настоящие подарки", UserDefaults.standard.bool(forKey: "flashgram.hideRealGifts"), { [weak host] value in
-                UserDefaults.standard.set(value, forKey: "flashgram.hideRealGifts")
-                flashgramEnableLocalGifts()
-                host?.refresh()
+        let allGifts = flashgramShownGifts(accountPeerId: accountPeerId, ownerPeerId: owner.id)
+        let gifts = allGifts.filter { value.filter.contains($0) }
+
+        if let selection = value.selection {
+            let selected = allGifts.filter { selection.contains($0.uid) }
+            let run: (@escaping ([FlashgramProfileGift]) -> Void) -> Void = { [weak host] f in
+                if selected.isEmpty {
+                    host?.message("Сначала отметь подарки.")
+                } else {
+                    f(selected)
+                }
+            }
+            rows.header("Выбрано: \(selected.count)")
+            rows.button("selectAll", "Выбрать все", {
+                change { $0.selection = gifts.map { $0.uid } }
             })
-            rows.text("hideRealFooter", "Скрываются только в твоём профиле на этом устройстве. Другие люди видят их как обычно.")
+            rows.button("moveSelected", "Переместить…", { [weak host] in
+                run { selected in
+                    if let host {
+                        flashgramMoveGifts(context: context, host: host, owner: owner, uids: selected.map { $0.uid }, completion: {
+                            change { $0.selection = nil }
+                        })
+                    }
+                }
+            })
+            rows.button("transferSelected", "Передать…", { [weak host] in
+                run { selected in
+                    if let host {
+                        flashgramTransferGifts(context: context, host: host, owner: owner, gifts: selected, completion: {
+                            change { $0.selection = nil }
+                        })
+                    }
+                }
+            })
+            rows.destructive("removeSelected", "Удалить…", { [weak host] in
+                run { selected in
+                    host?.confirm("Удалить выбранные подарки (\(selected.count))? Настоящие подарки не изменятся.", "Удалить", {
+                        flashgramRemoveProfileGifts(uids: selected.map { $0.uid })
+                        change { $0.selection = nil }
+                    })
+                }
+            })
+            rows.button("endSelection", "Снять выбор", {
+                change { $0.selection = nil }
+            })
+        } else {
+            rows.header("Добавить")
+            rows.button("add", isOwn ? "Добавить себе…" : "Отправить подарок…", { [weak host] in
+                host?.push(flashgramGiftFormController(context: context, owner: owner))
+            })
+            rows.button("copy", "Скопировать коллекцию…", { [weak host] in
+                if let host {
+                    flashgramCopyCollection(context: context, host: host, owner: owner)
+                }
+            })
+            if !host.status.isEmpty {
+                rows.text("status", host.status)
+            }
+            if isOwn {
+                rows.link("real", "Подарки из Telegram", "", { [weak host] in
+                    host?.push(flashgramRealGiftsController(context: context))
+                })
+            }
         }
 
         rows.header("Локальные: \(gifts.count)")
-        if gifts.isEmpty {
-            rows.text("empty", "Пока пусто.")
-        }
-        for gift in gifts.filter({ $0.isPinned }) + gifts.filter({ !$0.isPinned }) {
-            let uid = gift.uid
-            let title = (gift.isPinned ? "📌 " : "") + (gift.isHidden ? "🚫 " : "") + flashgramGiftTitle(gift.gift)
-            rows.link(uid, title, flashgramDateText(gift.date), { [weak host] in
-                guard let host, let gift = flashgramLoadProfileGifts(accountPeerId: accountPeerId, ownerPeerId: owner.id).first(where: { $0.uid == uid }) else {
-                    return
-                }
-                flashgramOpenGiftActions(context: context, host: host, owner: owner, gift: gift)
+        rows.link("filter", "Показывать", value.filter.title, { [weak host] in
+            host?.choose("Какие подарки показать", FlashgramGiftFilter.allCases.map { filter in
+                return (title: filter.title.prefix(1).uppercased() + filter.title.dropFirst(), isDestructive: false, action: {
+                    change { $0.filter = filter }
+                })
             })
+        })
+        if value.selection == nil && !gifts.isEmpty {
+            rows.button("select", "Выбрать несколько…", {
+                change { $0.selection = [] }
+            })
+            if allGifts.count > 1 {
+                rows.button("order", "Порядок подарков…", { [weak host] in
+                    host?.push(flashgramGiftOrderController(context: context, owner: owner))
+                })
+            }
         }
-        if !gifts.isEmpty {
+        if gifts.isEmpty {
+            rows.text("empty", allGifts.isEmpty ? "Пока пусто." : "По этому фильтру ничего нет.")
+        }
+        for gift in gifts {
+            let uid = gift.uid
+            if let selection = value.selection {
+                rows.check(uid, flashgramGiftRowTitle(gift), selection.contains(uid), {
+                    change { state in
+                        var selection = state.selection ?? []
+                        if let index = selection.firstIndex(of: uid) {
+                            selection.remove(at: index)
+                        } else {
+                            selection.append(uid)
+                        }
+                        state.selection = selection
+                    }
+                })
+            } else {
+                rows.link(uid, flashgramGiftRowTitle(gift), flashgramDateText(gift.date), { [weak host] in
+                    host?.push(flashgramGiftController(context: context, uid: uid))
+                })
+            }
+        }
+        if value.selection == nil && !allGifts.isEmpty {
             rows.header("Очистка")
             rows.destructive("removeAll", "Удалить все локальные подарки", { [weak host] in
                 host?.confirm("Удалить все локальные подарки этого профиля? Настоящие не изменятся.", "Удалить", {
@@ -594,122 +848,421 @@ func flashgramGiftListController(context: AccountContext, owner: EnginePeer) -> 
     })
 }
 
-private func flashgramOpenGiftActions(context: AccountContext, host: FlashgramMenuHost, owner: EnginePeer, gift: FlashgramProfileGift) {
+private func flashgramGiftOrderController(context: AccountContext, owner: EnginePeer) -> ViewController {
     let accountPeerId = context.account.peerId
-    let uid = gift.uid
-    var options: [(title: String, isDestructive: Bool, action: () -> Void)] = []
+    return flashgramMenuController(context: context, title: "Порядок подарков", rows: { host, rows in
+        rows.header("Порядок")
+        rows.movable(host, flashgramShownGifts(accountPeerId: accountPeerId, ownerPeerId: owner.id).map { (id: $0.uid, title: flashgramGiftRowTitle($0)) }, moved: { uids in
+            flashgramOrderProfileGifts(uids: uids)
+        }, removed: { uid in
+            flashgramRemoveProfileGifts(uids: [uid])
+        })
+        rows.text("footer", "Перетаскивай за полоски справа. Закреплённые всегда остаются в начале.")
+    })
+}
 
-    options.append((title: gift.isPinned ? "Открепить" : "Закрепить", isDestructive: false, action: {
-        flashgramUpdateProfileGift(uid: uid, { current in
-            var current = current
-            current.isPinned = !current.isPinned
-            return current
-        })
-    }))
-    options.append((title: gift.isHidden ? "Показать в профиле" : "Скрыть в профиле", isDestructive: false, action: {
-        flashgramUpdateProfileGift(uid: uid, { current in
-            var current = current
-            current.isHidden = !current.isHidden
-            return current
-        })
-    }))
-    options.append((title: "Поднять выше", isDestructive: false, action: {
-        flashgramMoveProfileGift(uid: uid, up: true)
-    }))
-    options.append((title: "Опустить ниже", isDestructive: false, action: {
-        flashgramMoveProfileGift(uid: uid, up: false)
-    }))
-    options.append((title: "Изменить отправителя", isDestructive: false, action: { [weak host] in
-        host?.pickPeer("От кого подарок", filter: [.onlyPrivateChats]) { peer in
-            flashgramUpdateProfileGift(uid: uid, { current in
-                var current = current
-                current.senderId = peer.id.toInt64()
-                return current
-            })
-        }
-    }))
-    options.append((title: "Изменить подпись", isDestructive: false, action: { [weak host] in
-        host?.edit("Подпись", "Пустое поле уберёт подпись.", value: gift.text ?? "", placeholder: "Подпись", limit: 255, apply: { text in
-            flashgramUpdateProfileGift(uid: uid, { current in
-                var current = current
-                current.text = text.isEmpty ? nil : text
-                return current
-            })
-            return nil
-        })
-    }))
-    options.append((title: "Изменить дату", isDestructive: false, action: { [weak host] in
-        host?.edit("Дата подарка", "Например 31.12.2026 18:30.", value: flashgramDateText(gift.date), placeholder: "31.12.2026 18:30", limit: 32, apply: { text in
-            guard let date = flashgramParseDate(text) else {
-                return "Не разобрал дату. Пример: 31.12.2026 18:30."
-            }
-            flashgramUpdateProfileGift(uid: uid, { current in
-                var current = current
-                current.date = date
-                return current
-            })
-            return nil
-        })
-    }))
-    switch gift.gift {
-    case let .generic(generic):
-        options.append((title: "Улучшить до NFT", isDestructive: false, action: { [weak host] in
-            host?.run(context.engine.payments.getStarGiftUpgradeAttributes(giftId: generic.id) |> take(1), next: { attributes in
-                var chosen: [StarGift.UniqueGift.Attribute] = []
-                for type in [StarGift.UniqueGift.Attribute.AttributeType.model, .pattern, .backdrop] {
-                    if let attribute = (attributes ?? []).filter({ $0.attributeType == type }).randomElement() {
-                        chosen.append(attribute)
-                    }
-                }
-                let unique = flashgramMakeLocalNft(from: generic, attributes: chosen, number: Int32.random(in: 1 ... 99999), ownerPeerId: owner.id)
-                let upgraded = FlashgramProfileGift(accountPeerId: accountPeerId, ownerPeerId: owner.id, gift: .unique(unique), date: flashgramNow(), senderPeerId: gift.senderId.flatMap { EnginePeer.Id($0) }, text: gift.text)
-                flashgramRemoveProfileGifts(uids: [uid])
-                let added = flashgramAppendProfileGifts([upgraded])
-                flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: .gifts, amount: 0, title: "Улучшение: \(flashgramGiftTitle(.unique(unique)))", date: flashgramNow(), giftUids: added, removedGifts: [gift]))
-                host?.message("Готово: \(flashgramGiftTitle(.unique(unique))).")
-            })
-        }))
-    case let .unique(unique):
-        options.append((title: "Надеть как статус", isDestructive: false, action: { [weak host] in
-            guard let emojiStatus = flashgramEmojiStatus(unique) else {
-                host?.message("У этого NFT не хватает данных для статуса.")
-                return
-            }
-            flashgramUpdateLocalProfile(owner.id, { profile in
-                var profile = profile
-                profile.title = owner.compactDisplayTitle
-                profile.emojiStatus = emojiStatus
-                return profile
-            })
-            host?.message("Готово. Снять можно в оформлении профиля: «Эмодзи-статус».")
-        }))
+/// Moves the gifts to the start, to the end or before another gift of the profile.
+private func flashgramMoveGifts(context: AccountContext, host: FlashgramMenuHost, owner: EnginePeer, uids: [String], completion: @escaping () -> Void) {
+    let accountPeerId = context.account.peerId
+    let rest: () -> [FlashgramProfileGift] = {
+        return flashgramShownGifts(accountPeerId: accountPeerId, ownerPeerId: owner.id).filter { !uids.contains($0.uid) }
     }
-    options.append((title: "Передать…", isDestructive: false, action: { [weak host] in
-        host?.pickPeer("Кому передать", filter: [.onlyPrivateChats]) { recipient in
-            guard recipient.id != owner.id else {
-                host?.message("Этот подарок уже у этого профиля.")
+    let apply: (Int) -> Void = { index in
+        var order = rest().map { $0.uid }
+        order.insert(contentsOf: uids, at: min(index, order.count))
+        flashgramOrderProfileGifts(uids: order)
+        completion()
+    }
+    host.choose("Куда переместить? Закреплённые останутся в начале.", [
+        (title: "В начало списка", isDestructive: false, action: {
+            apply(0)
+        }),
+        (title: "В конец списка", isDestructive: false, action: {
+            apply(Int.max)
+        }),
+        (title: "Перед подарком…", isDestructive: false, action: { [weak host] in
+            host?.push(flashgramMenuController(context: context, title: "Перед каким подарком?", rows: { host, rows in
+                rows.header("Подарки")
+                for (index, gift) in rest().enumerated() {
+                    rows.link(gift.uid, flashgramGiftRowTitle(gift), flashgramDateText(gift.date), { [weak host] in
+                        apply(index)
+                        host?.close()
+                    })
+                }
+            }))
+        })
+    ])
+}
+
+/// Gives local gifts to another profile of this device, for local stars when the user wants it.
+private func flashgramTransferGifts(context: AccountContext, host: FlashgramMenuHost, owner: EnginePeer, gifts: [FlashgramProfileGift], completion: @escaping () -> Void) {
+    let accountPeerId = context.account.peerId
+    host.pickPeer("Кому передать", filter: [.onlyPrivateChats]) { [weak host] recipient in
+        guard recipient.id != owner.id else {
+            host?.message("Эти подарки уже у этого профиля.")
+            return
+        }
+        let title = "Передача: \(gifts.count == 1 ? flashgramGiftTitle(gifts[0].gift) : "подарков \(gifts.count)") → \(recipient.id == accountPeerId ? "мне" : recipient.compactDisplayTitle)"
+        let transfer: (Int64) -> Void = { price in
+            if let problem = flashgramSpend(context: context, amount: price, ton: false) {
+                host?.message(problem)
                 return
-            }
-            var transferred = gift.gift
-            if case let .unique(unique) = gift.gift {
-                transferred = .unique(flashgramLocalCopy(of: unique, ownerPeerId: recipient.id))
             }
             let operationId = UUID().uuidString
-            let title = "Передача: \(flashgramGiftTitle(gift.gift)) → \(recipient.compactDisplayTitle)"
-            flashgramRemoveProfileGifts(uids: [uid])
-            flashgramAddOperation(FlashgramOperation(uid: operationId, accountPeerId: accountPeerId, kind: .gifts, amount: 0, title: title, date: flashgramNow(), removedGifts: [gift]))
-            let delivery = FlashgramGiftDelivery(operationId: operationId, accountPeerId: accountPeerId, gift: transferred, senderPeerId: owner.id, recipientPeerId: recipient.id, text: nil, date: flashgramNow(), title: title)
-            host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
+            flashgramRemoveProfileGifts(uids: gifts.map { $0.uid })
+            flashgramAddOperation(FlashgramOperation(uid: operationId, accountPeerId: accountPeerId, kind: .gifts, amount: -price, title: title, date: flashgramNow(), removedGifts: gifts))
+            let deliveries = gifts.map { gift in
+                return flashgramDeliverGift(account: context.account, delivery: FlashgramGiftDelivery(operationId: operationId, accountPeerId: accountPeerId, gift: flashgramGift(gift.gift, ownedBy: .peerId(recipient.id)), senderPeerId: owner.id, recipientPeerId: recipient.id, text: nil, date: flashgramNow(), title: title))
+            }
+            host?.run(combineLatest(deliveries) |> take(1), next: { _ in
+                completion()
                 host?.message("Готово. Передача видна только на этом устройстве, её можно отменить в «Истории операций».")
             })
         }
-    }))
-    options.append((title: "Удалить", isDestructive: true, action: { [weak host] in
-        host?.confirm("Удалить локальный подарок?", "Удалить", {
-            flashgramRemoveProfileGifts(uids: [uid])
+        host?.choose("Передать подарков: \(gifts.count)", [
+            (title: "Бесплатно", isDestructive: false, action: {
+                transfer(0)
+            }),
+            (title: "За локальные звёзды…", isDestructive: false, action: {
+                host?.edit("Цена передачи", "Сколько звёзд списать с локального баланса за все подарки.", value: "\(25 * gifts.count)", placeholder: "25", limit: 9, apply: { text in
+                    guard let price = Int64(text), price >= 0 else {
+                        return "Введи целое число от нуля."
+                    }
+                    transfer(price)
+                    return nil
+                })
+            })
+        ])
+    }
+}
+
+/// One local gift with everything that can be done with it.
+func flashgramGiftController(context: AccountContext, uid: String) -> ViewController {
+    let accountPeerId = context.account.peerId
+    let peers = Atomic<[EnginePeer.Id: EnginePeer]>(value: [:])
+
+    return flashgramMenuController(context: context, title: "Подарок", rows: { host, rows in
+        guard let gift = flashgramProfileGift(uid: uid) else {
+            rows.text("gone", "Этого подарка больше нет в профиле.")
+            return
+        }
+        let ownerPeerId = EnginePeer.Id(gift.ownerId)
+        let senderPeerId = gift.senderId.flatMap { EnginePeer.Id($0) }
+        let known = peers.with { $0 }
+        let missing = [ownerPeerId, senderPeerId].compactMap { $0 }.filter { known[$0] == nil }
+        if !missing.isEmpty {
+            host.run(combineLatest(missing.map { context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: $0)) }) |> take(1), next: { [weak host] loaded in
+                let found = loaded.compactMap { $0 }
+                let _ = peers.modify { peers in
+                    var peers = peers
+                    for peer in found {
+                        peers[peer.id] = peer
+                    }
+                    return peers
+                }
+                // Asked again only when something was found, or this would never end.
+                if !found.isEmpty {
+                    host?.refresh()
+                }
+            })
+        }
+        let update: (@escaping (inout FlashgramProfileGift) -> Void) -> Void = { f in
+            flashgramUpdateProfileGift(uid: uid, { current in
+                var current = current
+                f(&current)
+                return current
+            })
+        }
+        /// The actions that need the profile the gift is in.
+        let withOwner: (@escaping (FlashgramMenuHost, EnginePeer) -> Void) -> Void = { [weak host] f in
+            guard let host, let owner = known[ownerPeerId] else {
+                host?.message("Профиль ещё не загрузился. Попробуй ещё раз.")
+                return
+            }
+            f(host, owner)
+        }
+
+        rows.header(flashgramGiftTitle(gift.gift))
+        rows.toggle("pinned", "Закреплён в профиле", gift.isPinned, { value in
+            update { $0.isPinned = value }
         })
-    }))
-    host.choose(flashgramGiftTitle(gift.gift), options)
+        rows.toggle("shown", "Показывать в профиле", !gift.isHidden, { value in
+            update { $0.isHidden = !value }
+        })
+        rows.link("move", "Переместить", "", {
+            withOwner { host, owner in
+                flashgramMoveGifts(context: context, host: host, owner: owner, uids: [uid], completion: {})
+            }
+        })
+
+        rows.header("Данные")
+        rows.link("sender", "От кого", senderPeerId.flatMap { known[$0]?.compactDisplayTitle } ?? (senderPeerId == nil ? "не указан" : "…"), { [weak host] in
+            host?.choose("От кого", [
+                (title: "Выбрать…", isDestructive: false, action: {
+                    host?.pickPeer("От кого подарок", filter: [.onlyPrivateChats]) { peer in
+                        update { $0.senderId = peer.id.toInt64() }
+                    }
+                }),
+                (title: "Не указывать", isDestructive: false, action: {
+                    update { $0.senderId = nil }
+                })
+            ])
+        })
+        rows.link("text", "Подпись", gift.text ?? "нет", { [weak host] in
+            host?.edit("Подпись", "Пустое поле уберёт подпись.", value: gift.text ?? "", placeholder: "Подпись", limit: 255, apply: { text in
+                update { $0.text = text.isEmpty ? nil : text }
+                return nil
+            })
+        })
+        rows.link("date", "Дата", flashgramDateText(gift.date), { [weak host] in
+            host?.edit("Дата подарка", "Например 31.12.2026 18:30.", value: flashgramDateText(gift.date), placeholder: "31.12.2026 18:30", limit: 32, apply: { text in
+                guard let date = flashgramParseDate(text) else {
+                    return "Не разобрал дату. Пример: 31.12.2026 18:30."
+                }
+                update { $0.date = date }
+                return nil
+            })
+        })
+        if case let .unique(unique) = gift.gift {
+            rows.link("owner", "Владелец NFT", flashgramOwnerText(unique), { [weak host] in
+                host?.edit("Владелец NFT", "Адрес кошелька или имя вроде duck.ton. Пустое поле — этот профиль.", value: "", placeholder: "duck.ton", limit: 200, apply: { text in
+                    guard let owner = text.isEmpty ? .peerId(ownerPeerId) : flashgramNftOwner(text) else {
+                        return "Укажи адрес кошелька или имя, которое заканчивается на .ton."
+                    }
+                    update { $0.gift = .unique(flashgramLocalCopy(of: unique, owner: owner)) }
+                    return nil
+                })
+            })
+        }
+
+        rows.header("Действия")
+        switch gift.gift {
+        case let .generic(generic):
+            rows.button("upgrade", "Улучшить до NFT", { [weak host] in
+                host?.run(context.engine.payments.getStarGiftUpgradeAttributes(giftId: generic.id) |> take(1), next: { attributes in
+                    var chosen: [StarGift.UniqueGift.Attribute] = []
+                    for type in [StarGift.UniqueGift.Attribute.AttributeType.model, .pattern, .backdrop] {
+                        if let attribute = (attributes ?? []).filter({ $0.attributeType == type }).randomElement() {
+                            chosen.append(attribute)
+                        }
+                    }
+                    let unique = flashgramMakeLocalNft(from: generic, attributes: chosen, number: Int32.random(in: 1 ... 99999), ownerPeerId: ownerPeerId)
+                    let upgraded = FlashgramProfileGift(accountPeerId: accountPeerId, ownerPeerId: ownerPeerId, gift: .unique(unique), date: flashgramNow(), senderPeerId: senderPeerId, text: gift.text)
+                    flashgramRemoveProfileGifts(uids: [uid])
+                    let added = flashgramAppendProfileGifts([upgraded])
+                    flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: .gifts, amount: 0, title: "Улучшение: \(flashgramGiftTitle(.unique(unique)))", date: flashgramNow(), giftUids: added, removedGifts: [gift]))
+                    host?.message("Готово: \(flashgramGiftTitle(.unique(unique))). Он в списке подарков этого профиля.")
+                })
+            })
+        case let .unique(unique):
+            rows.button("wear", "Надеть как статус", {
+                withOwner { host, owner in
+                    guard let emojiStatus = flashgramEmojiStatus(unique) else {
+                        host.message("У этого NFT не хватает данных для статуса.")
+                        return
+                    }
+                    flashgramUpdateLocalProfile(ownerPeerId, { profile in
+                        var profile = profile
+                        profile.title = owner.compactDisplayTitle
+                        profile.emojiStatus = emojiStatus
+                        return profile
+                    })
+                    host.message("Готово. Снять можно в оформлении профиля: «Эмодзи-статус».")
+                }
+            })
+        }
+        rows.button("transfer", "Передать…", {
+            withOwner { host, owner in
+                flashgramTransferGifts(context: context, host: host, owner: owner, gifts: [gift], completion: {})
+            }
+        })
+        rows.button("sell", "Продать…", { [weak host] in
+            let sell: (Int64, Bool) -> Void = { amount, ton in
+                flashgramEnableLocalGifts()
+                flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: ton, value: (flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) ?? 0) + amount)
+                flashgramRemoveProfileGifts(uids: [uid])
+                flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: ton ? .gram : .stars, amount: amount, title: "Продажа: \(flashgramGiftTitle(gift.gift))", date: flashgramNow(), removedGifts: [gift]))
+                context.starsContext?.load(force: true)
+                context.tonContext?.load(force: true)
+                host?.message("Готово. Сумма на локальном балансе, продажу можно отменить в «Истории операций».")
+            }
+            host?.choose("Продать на этом устройстве", [
+                (title: "За звёзды…", isDestructive: false, action: {
+                    host?.edit("Цена в звёздах", "Придёт на локальный баланс.", value: "", placeholder: "1000", limit: 12, apply: { text in
+                        guard let amount = Int64(text), amount > 0 else {
+                            return "Введи целое число больше нуля."
+                        }
+                        sell(amount, false)
+                        return nil
+                    })
+                }),
+                (title: "За GRAM…", isDestructive: false, action: {
+                    host?.edit("Цена в GRAM", "Придёт на локальный баланс.", value: "", placeholder: "1,5", limit: 24, apply: { text in
+                        guard let amount = flashgramParseGram(text), amount > 0 else {
+                            return "Введи сумму больше нуля, например 1,5."
+                        }
+                        sell(amount, true)
+                        return nil
+                    })
+                })
+            ])
+        })
+        rows.destructive("remove", "Удалить", { [weak host] in
+            host?.confirm("Удалить локальный подарок?", "Удалить", {
+                flashgramRemoveProfileGifts(uids: [uid])
+                host?.close()
+            })
+        })
+        rows.text("footer", "Подарок есть только на этом устройстве. Настоящие подарки и деньги не меняются.")
+    })
+}
+
+// MARK: - Real gifts
+
+private struct FlashgramRealGiftsState {
+    var gifts: [ProfileGiftsContext.State.StarGift]?
+    var problem: String?
+    var selection: [String] = []
+}
+
+/// The account's own gifts in Telegram: they can be hidden on this device and copied to other profiles. The gifts
+/// themselves do not change.
+func flashgramRealGiftsController(context: AccountContext) -> ViewController {
+    let accountPeerId = context.account.peerId
+    let state = Atomic<FlashgramRealGiftsState>(value: FlashgramRealGiftsState())
+    let isStarted = Atomic<Bool>(value: false)
+
+    return flashgramMenuController(context: context, title: "Подарки из Telegram", rows: { host, rows in
+        let change: (@escaping (inout FlashgramRealGiftsState) -> Void) -> Void = { [weak host] f in
+            let _ = state.modify { state in
+                var state = state
+                f(&state)
+                return state
+            }
+            host?.refresh()
+        }
+        let load: () -> Void = { [weak host] in
+            host?.setStatus("Загрузка подарков…")
+            host?.run(flashgramLoadCollection(context: context, peerId: accountPeerId, isOwn: true, progress: { [weak host] loaded, _ in
+                host?.setStatus("Загружено подарков: \(loaded)")
+            }), next: { [weak host] result in
+                host?.setStatus("")
+                change {
+                    $0.gifts = result.gifts.filter { flashgramGiftKey($0) != nil }
+                    $0.problem = result.problem
+                    $0.selection = []
+                }
+            })
+        }
+        if !isStarted.swap(true) {
+            Queue.mainQueue().justDispatch(load)
+        }
+
+        let value = state.with { $0 }
+        let hidden = flashgramLoadHiddenGifts(accountPeerId: accountPeerId)
+        let hiddenKeys = Set(hidden.map { $0.key })
+        let shown = (value.gifts ?? []).filter { !hiddenKeys.contains(flashgramGiftKey($0) ?? "") }
+        let hidesAll = flashgramHidesRealGifts(accountPeerId: accountPeerId)
+
+        rows.header("Все сразу")
+        rows.toggle("hideReal", "Скрыть настоящие подарки", hidesAll, { value in
+            flashgramEnableLocalGifts()
+            flashgramSetHidesRealGifts(accountPeerId: accountPeerId, value: value)
+            load()
+        })
+        rows.text("hideRealFooter", "Скрываются только в твоём профиле на этом устройстве. Другие люди видят их как обычно.")
+
+        if !value.selection.isEmpty {
+            let selected = shown.filter { value.selection.contains(flashgramGiftKey($0) ?? "") }
+            rows.header("Выбрано: \(selected.count)")
+            rows.button("hideSelected", "Скрыть у себя", {
+                flashgramEnableLocalGifts()
+                flashgramHideGifts(selected.compactMap { gift in
+                    return flashgramGiftKey(gift).flatMap { FlashgramHiddenGift(accountPeerId: accountPeerId, key: $0, title: flashgramGiftTitle(gift.gift)) }
+                })
+                change { $0.selection = [] }
+            })
+            rows.button("copySelected", "Передать копии…", { [weak host] in
+                if let host {
+                    flashgramTransferCopies(context: context, host: host, gifts: selected, completion: {
+                        change { $0.selection = [] }
+                    })
+                }
+            })
+            rows.button("endSelection", "Снять выбор", {
+                change { $0.selection = [] }
+            })
+        }
+
+        rows.header("В профиле: \(shown.count)")
+        rows.button("reload", "Обновить список", load)
+        if !host.status.isEmpty {
+            rows.text("status", host.status)
+        } else if let problem = value.problem {
+            rows.text("problem", problem)
+        } else if hidesAll {
+            rows.text("allHidden", "Сейчас скрыты все. Выключи переключатель выше, чтобы выбирать подарки по одному.")
+        } else if value.gifts != nil && shown.isEmpty {
+            rows.text("empty", hidden.isEmpty ? "В профиле Telegram нет подарков." : "Все подарки скрыты.")
+        }
+        for gift in shown {
+            guard let key = flashgramGiftKey(gift) else {
+                continue
+            }
+            rows.check(key, flashgramGiftTitle(gift.gift), value.selection.contains(key), {
+                change { state in
+                    if let index = state.selection.firstIndex(of: key) {
+                        state.selection.remove(at: index)
+                    } else {
+                        state.selection.append(key)
+                    }
+                }
+            })
+        }
+        rows.text("footer", "Отметь подарки, чтобы скрыть их у себя или передать копии. Оригиналы остаются у тебя в Telegram.")
+
+        if !hidden.isEmpty {
+            rows.header("Скрытые: \(hidden.count)")
+            rows.button("returnAll", "Вернуть все", {
+                flashgramUnhideGifts(accountPeerId: accountPeerId, keys: hidden.map { $0.key })
+                load()
+            })
+            for gift in hidden {
+                rows.link("hidden\(gift.key)", gift.title, "вернуть", {
+                    flashgramUnhideGifts(accountPeerId: accountPeerId, keys: [gift.key])
+                    load()
+                })
+            }
+        }
+    })
+}
+
+/// Copies of real gifts go to another profile of this device, and the originals are hidden on it.
+private func flashgramTransferCopies(context: AccountContext, host: FlashgramMenuHost, gifts: [ProfileGiftsContext.State.StarGift], completion: @escaping () -> Void) {
+    let accountPeerId = context.account.peerId
+    host.pickPeer("Кому передать копии", filter: [.onlyPrivateChats]) { [weak host] recipient in
+        guard recipient.id != accountPeerId else {
+            host?.message("Выбери другого получателя.")
+            return
+        }
+        host?.confirm("Передать копии (\(gifts.count)) профилю «\(recipient.compactDisplayTitle)»?\n\nЭто видно только на этом устройстве. Оригиналы скроются у тебя здесь, а в Telegram останутся на месте.", "Передать", {
+            let operationId = UUID().uuidString
+            let title = "Передача копий: \(gifts.count == 1 ? flashgramGiftTitle(gifts[0].gift) : "подарков \(gifts.count)") → \(recipient.compactDisplayTitle)"
+            let hidden = gifts.compactMap { gift in
+                return flashgramGiftKey(gift).flatMap { FlashgramHiddenGift(accountPeerId: accountPeerId, key: $0, title: flashgramGiftTitle(gift.gift)) }
+            }
+            flashgramEnableLocalGifts()
+            flashgramHideGifts(hidden)
+            flashgramAddOperation(FlashgramOperation(uid: operationId, accountPeerId: accountPeerId, kind: .gifts, amount: 0, title: title, date: flashgramNow(), hiddenGiftKeys: hidden.map { $0.key }))
+            let deliveries = gifts.map { gift in
+                return flashgramDeliverGift(account: context.account, delivery: FlashgramGiftDelivery(operationId: operationId, accountPeerId: accountPeerId, gift: flashgramGift(gift.gift, ownedBy: .peerId(recipient.id)), senderPeerId: accountPeerId, recipientPeerId: recipient.id, text: nil, date: flashgramNow(), title: title))
+            }
+            host?.run(combineLatest(deliveries) |> take(1), next: { _ in
+                completion()
+                host?.message("Готово. Отменить можно в «Истории операций», тогда оригиналы снова появятся.")
+            })
+        })
+    }
 }
 
 // MARK: - Crafting
@@ -740,81 +1293,264 @@ func flashgramCraft(context: AccountContext, host: FlashgramMenuHost) {
 
 // MARK: - Waiting gifts and history
 
+extension FlashgramOperation {
+    var concernsGifts: Bool {
+        return self.kind == .gifts || !self.giftUids.isEmpty || !self.removedGifts.isEmpty
+    }
+}
+
+private enum FlashgramHistoryFilter: CaseIterable {
+    case all
+    case scheduled
+    case generic
+    case nft
+    case transfers
+    case crafts
+    case copies
+
+    var title: String {
+        switch self {
+        case .all:
+            return "Все операции"
+        case .scheduled:
+            return "Отложенные"
+        case .generic:
+            return "Обычные подарки"
+        case .nft:
+            return "Только NFT"
+        case .transfers:
+            return "Передачи"
+        case .crafts:
+            return "Крафт"
+        case .copies:
+            return "Копирование"
+        }
+    }
+
+    // The titles are made here, and a collectible's always has its diamond.
+    func contains(title: String) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .scheduled:
+            return false
+        case .generic:
+            return !title.contains("💎") && !title.hasPrefix("Копирование")
+        case .nft:
+            return title.contains("💎")
+        case .transfers:
+            return title.hasPrefix("Передача")
+        case .crafts:
+            return title.hasPrefix("Крафт")
+        case .copies:
+            return title.hasPrefix("Копирование")
+        }
+    }
+}
+
+private func flashgramAddScheduledRow(context: AccountContext, host: FlashgramMenuHost, rows: FlashgramMenuRows, item: FlashgramGiftDelivery) {
+    let accountPeerId = context.account.peerId
+    let uid = item.uid
+    let update: (@escaping (inout FlashgramGiftDelivery) -> Void) -> Void = { f in
+        flashgramUpdateScheduledGift(uid: uid, { current in
+            var current = current
+            f(&current)
+            return current
+        })
+    }
+    rows.link("scheduled\(uid)", flashgramGiftTitle(item.gift), flashgramDateText(item.date), { [weak host] in
+        var options: [(title: String, isDestructive: Bool, action: () -> Void)] = [
+            (title: "Доставить сейчас", isDestructive: false, action: {
+                flashgramRemoveScheduledGift(uid: uid)
+                var delivery = item
+                delivery.date = flashgramNow()
+                host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
+                    host?.message("Готово.")
+                })
+            }),
+            (title: "Изменить дату", isDestructive: false, action: {
+                host?.edit("Дата и время", flashgramDateHint, value: flashgramDateText(item.date), placeholder: "+10м", limit: 32, apply: { text in
+                    guard let date = flashgramParseDate(text), date > flashgramNow() else {
+                        return "Нужна будущая дата. \(flashgramDateHint)"
+                    }
+                    update { $0.date = date }
+                    return nil
+                })
+            }),
+            (title: "Изменить получателя", isDestructive: false, action: {
+                host?.pickPeer("Кому подарок", filter: [.onlyPrivateChats]) { peer in
+                    update { delivery in
+                        delivery.recipientId = peer.id.toInt64()
+                        if peer.id != accountPeerId {
+                            delivery.senderId = accountPeerId.toInt64()
+                        } else if delivery.senderId == accountPeerId.toInt64() {
+                            delivery.senderId = nil
+                        }
+                        if case let .unique(unique) = delivery.gift, case .peerId = unique.owner {
+                            delivery.gift = .unique(flashgramLocalCopy(of: unique, ownerPeerId: peer.id))
+                        }
+                    }
+                }
+            })
+        ]
+        if item.recipientId == accountPeerId.toInt64() {
+            options.append((title: "Изменить отправителя", isDestructive: false, action: {
+                host?.pickPeer("От кого подарок", filter: [.onlyPrivateChats]) { peer in
+                    update { $0.senderId = peer.id == accountPeerId ? nil : peer.id.toInt64() }
+                }
+            }))
+        }
+        options.append((title: "Изменить подпись", isDestructive: false, action: {
+            host?.edit("Подпись", "Пустое поле уберёт подпись.", value: item.text ?? "", placeholder: "Подпись", limit: 255, apply: { text in
+                update { $0.text = text.isEmpty ? nil : text }
+                return nil
+            })
+        }))
+        options.append((title: "Убрать из очереди", isDestructive: true, action: {
+            flashgramRemoveScheduledGift(uid: uid)
+        }))
+        host?.choose(item.title, options)
+    })
+}
+
 func flashgramHistoryController(context: AccountContext) -> ViewController {
     let accountPeerId = context.account.peerId
+    let filter = Atomic<FlashgramHistoryFilter>(value: .all)
     return flashgramMenuController(context: context, title: "История операций", rows: { host, rows in
+        let currentFilter = filter.with { $0 }
+        rows.header("Показывать")
+        rows.link("filter", currentFilter.title, "", { [weak host] in
+            host?.choose("Какие операции показать", FlashgramHistoryFilter.allCases.map { value in
+                return (title: value.title, isDestructive: false, action: {
+                    let _ = filter.swap(value)
+                    host?.refresh()
+                })
+            })
+        })
+
         let scheduled = flashgramLoadScheduledGifts(accountPeerId: accountPeerId)
-        if !scheduled.isEmpty {
-            rows.header("Отложено: \(scheduled.count)")
-            for item in scheduled {
-                let uid = item.uid
-                rows.link("scheduled\(uid)", flashgramGiftTitle(item.gift), flashgramDateText(item.date), { [weak host] in
-                    host?.choose(item.title, [
-                        (title: "Доставить сейчас", isDestructive: false, action: {
-                            flashgramRemoveScheduledGift(uid: uid)
-                            var delivery = item
-                            delivery.date = flashgramNow()
-                            host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
-                                host?.message("Готово.")
-                            })
-                        }),
-                        (title: "Изменить дату", isDestructive: false, action: {
-                            host?.edit("Дата и время", flashgramDateHint, value: flashgramDateText(item.date), placeholder: "+10м", limit: 32, apply: { text in
-                                guard let date = flashgramParseDate(text), date > flashgramNow() else {
-                                    return "Нужна будущая дата. \(flashgramDateHint)"
-                                }
-                                flashgramUpdateScheduledGift(uid: uid, { current in
-                                    var current = current
-                                    current.date = date
-                                    return current
-                                })
-                                return nil
-                            })
-                        }),
-                        (title: "Изменить подпись", isDestructive: false, action: {
-                            host?.edit("Подпись", "Пустое поле уберёт подпись.", value: item.text ?? "", placeholder: "Подпись", limit: 255, apply: { text in
-                                flashgramUpdateScheduledGift(uid: uid, { current in
-                                    var current = current
-                                    current.text = text.isEmpty ? nil : text
-                                    return current
-                                })
-                                return nil
-                            })
-                        }),
-                        (title: "Убрать из очереди", isDestructive: true, action: {
-                            flashgramRemoveScheduledGift(uid: uid)
-                        })
-                    ])
+        if currentFilter == .all || currentFilter == .scheduled {
+            if !scheduled.isEmpty {
+                rows.header("Отложено: \(scheduled.count)")
+                for item in scheduled {
+                    flashgramAddScheduledRow(context: context, host: host, rows: rows, item: item)
+                }
+                rows.text("scheduledFooter", "Если приложение было закрыто, просроченные подарки появятся после запуска.")
+            } else if currentFilter == .scheduled {
+                rows.text("noScheduled", "Отложенных подарков нет.")
+            }
+        }
+        if currentFilter != .scheduled {
+            rows.header("Подарки")
+            let operations = flashgramLoadOperations(accountPeerId: accountPeerId).filter { $0.concernsGifts && currentFilter.contains(title: $0.title) }
+            if operations.isEmpty {
+                rows.text("empty", currentFilter == .all ? "Пока пусто." : "По этому фильтру ничего нет.")
+            }
+            for operation in operations {
+                let uid = operation.uid
+                rows.link(uid, operation.title, flashgramDateText(operation.date), { [weak host] in
+                    host?.push(flashgramGiftOperationController(context: context, uid: uid))
                 })
             }
-            rows.text("scheduledFooter", "Если приложение было закрыто, просроченные подарки появятся после запуска.")
+        }
+    })
+}
+
+/// A gift operation: what it did, who took part, and its fields that can be changed.
+private func flashgramGiftOperationController(context: AccountContext, uid: String) -> ViewController {
+    let accountPeerId = context.account.peerId
+    return flashgramMenuController(context: context, title: "Операция", rows: { host, rows in
+        let operations = flashgramLoadOperations(accountPeerId: accountPeerId)
+        guard let operation = operations.first(where: { $0.uid == uid }) else {
+            rows.text("gone", "Этой операции больше нет.")
+            return
+        }
+        let gifts = operation.giftUids.compactMap { flashgramProfileGift(uid: $0) }
+
+        rows.header("Операция")
+        rows.text("title", operation.title)
+        if operation.amount != 0 {
+            let amount = operation.kind == .gram ? "\(flashgramGramText(operation.amount)) GRAM" : "\(operation.amount) ⭐"
+            rows.text("amount", operation.amount < 0 ? "Списано с локального баланса: \(amount.dropFirst())" : "Пришло на локальный баланс: \(amount)")
+        }
+        if !gifts.isEmpty {
+            rows.header("Результат: \(gifts.count)")
+            for gift in gifts {
+                let giftUid = gift.uid
+                rows.link("gift\(giftUid)", flashgramGiftTitle(gift.gift), flashgramDateText(gift.date), { [weak host] in
+                    host?.push(flashgramGiftController(context: context, uid: giftUid))
+                })
+            }
+        }
+        if !operation.removedGifts.isEmpty {
+            rows.header("Использованы: \(operation.removedGifts.count)")
+            rows.text("removed", operation.removedGifts.map { flashgramGiftTitle($0.gift) }.joined(separator: "\n"))
         }
 
-        rows.header("Подарки")
-        let operations = flashgramLoadOperations(accountPeerId: accountPeerId).filter { $0.kind == .gifts }
-        if operations.isEmpty {
-            rows.text("empty", "Пока пусто.")
-        }
-        for operation in operations {
-            let uid = operation.uid
-            rows.link(uid, operation.title, flashgramDateText(operation.date), { [weak host] in
-                host?.choose(operation.title, [
-                    (title: "Отменить операцию", isDestructive: true, action: {
-                        host?.confirm("Отменить эту операцию? Её подарки и карточки исчезнут, списанные локальные звёзды вернутся.", "Отменить операцию", {
-                            guard let current = flashgramLoadOperations(accountPeerId: accountPeerId).first(where: { $0.uid == uid }) else {
-                                return
-                            }
-                            host?.run(flashgramUndoOperation(account: context.account, operation: current), next: { _ in
-                                context.starsContext?.load(force: true)
-                            })
-                        })
-                    }),
-                    (title: "Убрать запись", isDestructive: false, action: {
-                        flashgramRemoveOperation(uid: uid)
-                    })
-                ])
+        // A copied collection has many dates and no cards, so only its gifts are edited.
+        if let first = gifts.first, gifts.count == operation.giftUids.count, !operation.title.hasPrefix("Копирование"), Set(gifts.map { $0.ownerId }).count == 1 {
+            let recipientPeerId = EnginePeer.Id(first.ownerId)
+            let senderPeerId = first.senderId.flatMap { EnginePeer.Id($0) }
+            let apply: (EnginePeer.Id?, EnginePeer.Id, Int32, String?) -> Void = { [weak host] sender, recipient, date, text in
+                host?.run(flashgramChangeGifts(account: context.account, operation: operation, senderPeerId: sender, recipientPeerId: recipient, date: date, text: text), next: { _ in
+                    host?.refresh()
+                })
+            }
+            let firstDate = gifts.map { $0.date }.min() ?? first.date
+            rows.header("Изменить")
+            rows.button("recipient", "Получатель…", { [weak host] in
+                host?.pickPeer("Кому подарок", filter: [.onlyPrivateChats]) { peer in
+                    let sender = peer.id == accountPeerId && senderPeerId == accountPeerId ? nil : senderPeerId
+                    apply(sender, peer.id, firstDate, first.text)
+                }
             })
+            if recipientPeerId == accountPeerId {
+                rows.button("sender", "Отправитель…", { [weak host] in
+                    host?.pickPeer("От кого подарок", filter: [.onlyPrivateChats]) { peer in
+                        apply(peer.id == accountPeerId ? nil : peer.id, recipientPeerId, firstDate, first.text)
+                    }
+                })
+            }
+            rows.link("date", "Дата", flashgramDateText(firstDate), { [weak host] in
+                host?.edit("Дата", "Например 31.12.2026 18:30.", value: flashgramDateText(firstDate), placeholder: "31.12.2026 18:30", limit: 32, apply: { text in
+                    guard let date = flashgramParseDate(text) else {
+                        return "Не разобрал дату. Пример: 31.12.2026 18:30."
+                    }
+                    apply(senderPeerId, recipientPeerId, date, first.text)
+                    return nil
+                })
+            })
+            rows.link("text", "Подпись", first.text ?? "нет", { [weak host] in
+                host?.edit("Подпись", "Пустое поле уберёт подпись.", value: first.text ?? "", placeholder: "Подпись", limit: 255, apply: { text in
+                    apply(senderPeerId, recipientPeerId, firstDate, text.isEmpty ? nil : text)
+                    return nil
+                })
+            })
+            rows.text("editFooter", "Карточка в чате и подарок в профиле меняются вместе.")
         }
+
+        rows.header("Действия")
+        rows.destructive("undo", "Отменить операцию", { [weak host] in
+            // A gift that went further can only come back from the last operation with it.
+            let isUsedLater = operations.contains(where: { other in
+                return other.uid != uid && other.removedGifts.contains(where: { operation.giftUids.contains($0.uid) })
+            })
+            if isUsedLater {
+                host?.message("Подарок из этой операции уже передан, продан или улучшен. Сначала отмени более позднюю операцию.")
+                return
+            }
+            host?.confirm("Отменить эту операцию? Её подарки и карточки исчезнут, использованные подарки и списания вернутся.", "Отменить операцию", {
+                host?.run(flashgramUndoOperation(account: context.account, operation: operation), next: { _ in
+                    context.starsContext?.load(force: true)
+                    context.tonContext?.load(force: true)
+                    host?.close()
+                })
+            })
+        })
+        rows.button("remove", "Убрать запись", { [weak host] in
+            flashgramRemoveOperation(uid: uid)
+            host?.close()
+        })
     })
 }
 
@@ -851,7 +1587,10 @@ func flashgramGiftsMenuController(context: AccountContext) -> ViewController {
                 host?.push(flashgramGiftListController(context: context, owner: peer))
             }
         })
-        rows.link("history", "История операций", "\(flashgramLoadOperations(accountPeerId: host.accountPeerId).filter { $0.kind == .gifts }.count)", { [weak host] in
+        rows.link("real", "Подарки из Telegram", flashgramLoadHiddenGifts(accountPeerId: host.accountPeerId).isEmpty ? "" : "скрыто \(flashgramLoadHiddenGifts(accountPeerId: host.accountPeerId).count)", { [weak host] in
+            host?.push(flashgramRealGiftsController(context: context))
+        })
+        rows.link("history", "История операций", "\(flashgramLoadOperations(accountPeerId: host.accountPeerId).filter { $0.concernsGifts }.count)", { [weak host] in
             host?.push(flashgramHistoryController(context: context))
         })
         rows.text("footer", "Всё локально: подарки видны только тебе, ничего не покупается и никому не отправляется.")

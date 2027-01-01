@@ -26,6 +26,7 @@ private func flashgramVersionString() -> String {
 public func flashgramSettingsController(context: AccountContext) -> ViewController {
     return flashgramMenuController(context: context, title: "Flashgram", rows: { host, rows in
         let defaults = UserDefaults.standard
+        let accountPeerId = context.account.peerId
         let settingToggle: (String, String) -> Void = { [weak host] key, title in
             rows.toggle(key, title, defaults.bool(forKey: key), { value in
                 defaults.set(value, forKey: key)
@@ -57,15 +58,18 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
         rows.link("others", "Каналы и другие профили", "", { [weak host] in
             host?.push(flashgramOtherProfilesController(context: context))
         })
-        rows.toggle(FlashgramSettings.localGiftsEnabledKey, "Показывать локальные подарки и балансы", defaults.bool(forKey: FlashgramSettings.localGiftsEnabledKey), { [weak host] value in
-            defaults.set(value, forKey: FlashgramSettings.localGiftsEnabledKey)
+        rows.link("premium", "Функции Premium", "", { [weak host] in
+            host?.push(flashgramPremiumController(context: context))
+        })
+        rows.toggle(FlashgramSettings.localGiftsEnabledKey, "Показывать локальные подарки и балансы", flashgramLocalGiftsEnabled(), { [weak host] value in
+            flashgramSetLocalGiftsEnabled(value)
             // The balances the switch starts with the first time it is turned on.
             let initializedKey = "flashgram.balancesInitialized"
             if value && !defaults.bool(forKey: initializedKey) {
                 defaults.set(true, forKey: initializedKey)
-                if flashgramLocalBalance(ton: false) == nil && flashgramLocalBalance(ton: true) == nil {
-                    flashgramSetLocalBalance(ton: false, value: 100000)
-                    flashgramSetLocalBalance(ton: true, value: flashgramParseGram("1000"))
+                if flashgramLocalBalance(accountPeerId: accountPeerId, ton: false) == nil && flashgramLocalBalance(accountPeerId: accountPeerId, ton: true) == nil {
+                    flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: false, value: 100000)
+                    flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: true, value: flashgramParseGram("1000"))
                 }
             }
             context.starsContext?.load(force: true)
@@ -79,9 +83,8 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
             host?.push(flashgramGuideController(context: context))
         })
         rows.destructive("clear", "Очистить всё оформление", { [weak host] in
-            host?.confirm("Удалить все локальные профили, подарки, балансы, статистику постов и историю? Отложенные подарки будут отменены. Настоящие данные Telegram не изменятся.", "Очистить", {
+            host?.confirm("Удалить все локальные профили, подарки, балансы, адрес кошелька, черновики, статистику постов и историю этого аккаунта? Отложенные подарки будут отменены. Настоящие данные Telegram не изменятся.", "Очистить", {
                 flashgramClearLocalData(accountPeerId: context.account.peerId)
-                defaults.removeObject(forKey: "flashgram.hideRealGifts")
                 context.starsContext?.load(force: true)
                 context.tonContext?.load(force: true)
             })
@@ -99,13 +102,18 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
 private func flashgramGuideController(context: AccountContext) -> ViewController {
     let sections: [(title: String, text: String)] = [
         ("Как открыть меню", "Три раза подряд нажми на вкладку «Чаты» или удерживай её и выбери «Flashgram»."),
-        ("Мой профиль", "Значок Premium, галочка, верификация, эмодзи-статус, юзернеймы, номер, рейтинг, часы работы, адрес, цвета и фон. Пустое поле всегда возвращает настоящее значение."),
-        ("Подарки себе и другим", "«Подарки и NFT» → «Добавить себе» или «Отправить подарок». Выбери обычный подарок, NFT по ссылке или создай NFT с моделью, фоном, узором и номером. Можно указать отправителя, подпись, дату, количество и интервал."),
-        ("Отложенные подарки", "Будущая дата откладывает подарок. Он появится, пока приложение открыто, или сразу после следующего запуска. Очередь видна в «Истории операций»: там можно доставить сейчас, изменить дату и подпись или убрать."),
-        ("Мои подарки", "Нажми на подарок, чтобы закрепить, скрыть, переместить, изменить, улучшить до NFT, надеть как статус, передать или удалить."),
+        ("Мой профиль", "Значок Premium, галочка, верификация, эмодзи-статус, NFT-юзернеймы с ценой и датой, номер, рейтинг, канал, часы работы, адрес, цвета и фон. Пустое поле всегда возвращает настоящее значение. Каждый аккаунт хранит своё оформление отдельно."),
+        ("Рейтинг", "Задай баллы или уровень от −1, границы посчитаются сами. Начисление добавит баллы позже: укажи их число и срок. «Вернуть рейтинг Telegram» убирает всё сразу."),
+        ("Подарки себе и другим", "«Подарки и NFT» → «Добавить себе» или «Отправить подарок». Выбери обычный подарок, NFT по ссылке или создай NFT с моделью, фоном, узором и номером. Можно указать отправителя, подпись, дату, количество, интервал, владельца NFT и сумму, которая спишется с локального баланса."),
+        ("Отложенные подарки", "Будущая дата откладывает подарок. Он появится, пока приложение открыто, или сразу после следующего запуска. Очередь видна в «Истории операций»: там можно доставить сейчас, изменить получателя, отправителя, дату и подпись или убрать."),
+        ("Мои подарки", "Нажми на подарок, чтобы закрепить, скрыть, переместить, изменить, улучшить до NFT, надеть как статус, передать, продать или удалить. «Выбрать несколько» переносит, передаёт и удаляет сразу много. «Порядок подарков» — перетаскивание за полоски справа."),
+        ("Подарки из Telegram", "Свои настоящие подарки можно скрыть у себя по одному или передать их копии. В Telegram они остаются на месте. Вернуть скрытый подарок можно там же, в разделе «Скрытые»."),
         ("Копирование коллекции", "Копируются публичные подарки выбранного профиля. Уже скопированные пропускаются. Если загрузилось не всё, ничего не добавляется. Отменить можно в «Истории операций»."),
-        ("Деньги", "Задай баланс звёзд или GRAM либо добавь операцию со знаком: +100 или -25. История хранится на этом устройстве."),
-        ("Каналы и посты", "Подписчиков, галочку и юзернеймы канала меняй в «Каналы и другие профили». Просмотры, пересылки и реакции поста — долгим нажатием на пост → «Локальная статистика»."),
+        ("История операций", "Нажми на запись, чтобы увидеть подарки и списания, изменить участников, дату и подпись или отменить операцию. Если подарок потом передан или продан, сначала отмени более позднюю запись."),
+        ("Деньги", "Задай баланс звёзд или GRAM либо добавь операцию со знаком: +100 или -25. Нажатие на операцию открывает все её поля. История хранится на этом устройстве."),
+        ("Кошелёк GRAM", "«Деньги» → «Адрес кошелька» меняет адрес на карточке и в QR-коде только у тебя, покупка на таком QR-коде отключена. Не давай этот адрес для настоящих переводов: деньги придут его владельцу. Пока задан локальный баланс, «Отправить» в кошельке открывает локальный перевод, а настоящий доступен внизу этого экрана. Локальные NFT видны под карточкой, их можно наклеить на неё."),
+        ("Каналы и посты", "Подписчиков, бусты, уровень, галочку, юзернеймы и публикации канала меняй в «Каналы и другие профили». Там же канал можно показать в своём профиле. Просмотры, пересылки и реакции поста — ещё и долгим нажатием на пост → «Локальная статистика»."),
+        ("Функции Premium", "Предпросмотр бизнес-сообщений, быстрых ответов, чат-бота и приватности. Это черновики: Telegram их не получает, сам ничего не отправляет и не меняет. Цветные теги папок работают у тебя и без подписки."),
         ("Что видят другие", "Ничего из этого. Всё оформление существует только на этом устройстве и никуда не отправляется.")
     ]
     return flashgramMenuController(context: context, title: "Руководство", rows: { _, rows in

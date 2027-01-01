@@ -28,4 +28,11 @@ public struct ItemListNavigationButton {}
 public enum ItemListControllerTitle: Equatable { case text(String) }
 public struct ItemListControllerState { public init(presentationData: ItemListPresentationData, title: ItemListControllerTitle, leftNavigationButton: ItemListNavigationButton?, rightNavigationButton: ItemListNavigationButton?, secondaryRightNavigationButton: ItemListNavigationButton? = nil, backNavigationButton: ItemListBackButton?, animateChanges: Bool = true) {} }
 public final class ItemListNodeState { public init<T: ItemListNodeEntry>(presentationData: ItemListPresentationData, entries: [T], style: ItemListStyle, crossfadeState: Bool = false, animateChanges: Bool = true, scrollEnabled: Bool = true) {} }
-open class ItemListController: ViewController {}
+open class ItemListController: ViewController {
+    public func setReorderEntry<T: ItemListNodeEntry>(_ f: @escaping (Int, Int, [T]) -> Signal<Bool, NoError>) {}
+    public func setReorderCompleted<T: ItemListNodeEntry>(_ f: @escaping ([T]) -> Void) {}
+}
+public enum ItemListCheckboxItemStyle { case left; case right }
+public enum ItemListCheckboxItemColor { case accent; case secondary }
+public class ItemListCheckboxItem: ListViewItem { public enum IconPlacement { case `default`; case check }; public enum TextColor { case primary; case accent }
+    public init(presentationData: ItemListPresentationData, systemStyle: ItemListSystemStyle = .legacy, icon: UIImage? = nil, iconSize: CGSize? = nil, iconPlacement: IconPlacement = .default, title: String, subtitle: String? = nil, style: ItemListCheckboxItemStyle, color: ItemListCheckboxItemColor = .accent, textColor: TextColor = .primary, checked: Bool, enabled: Bool = true, zeroSeparatorInsets: Bool, sectionId: ItemListSectionId, action: @escaping () -> Void, deleteAction: (() -> Void)? = nil, tag: Any? = nil) {} }
