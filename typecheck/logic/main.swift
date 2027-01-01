@@ -68,7 +68,7 @@ expect(rated.currentPoints(now: 999), 100, "waits for the addition"); expect(rat
 expect(flashgramColorRgb(number: flashgramColorNumber(rgb: 0xFF8A3D)), 0xFF8A3D, "own colour"); expect(flashgramColorRgb(number: 5), nil, "colour of Telegram"); expect(flashgramColorRgb(number: flashgramColorNumber(rgb: 0)), 0, "black")
 // collectibles
 flashgramUpdateLocalProfile(me, { p in var p = p; p.usernames = ["Duck"]; p.collectibles = [FlashgramCollectible(name: "duck", nanoGram: 7, usdCents: 9, date: 3)]; return p })
-expect(flashgramCollectibleInfo(subject: .username("DUCK"))?.cryptoCurrencyAmount, 7, "price of a username"); expect(flashgramCollectibleInfo(subject: .username("goose")) == nil, true, "no price")
+expect(testCollectibleInfo(.username("DUCK"))?.cryptoCurrencyAmount, 7, "price of a username"); expect(testCollectibleInfo(.username("goose")) == nil, true, "no price")
 // owner kept or changed
 expect(flashgramLocalCopy(of: nft, owner: .name("duck.ton")).owner, .name("duck.ton"), "owner by name")
 // order

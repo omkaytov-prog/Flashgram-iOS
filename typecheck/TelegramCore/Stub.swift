@@ -148,3 +148,4 @@ public final class TelegramEngine {
     public let data: EngineData; public let payments: Payments; public let peers: Peers
     init() { fatalError() }
 }
+public func testCollectibleInfo(_ subject: TelegramCollectibleItemInfo.Subject) -> TelegramCollectibleItemInfo? { return flashgramCollectibleInfo(subject: subject) }
