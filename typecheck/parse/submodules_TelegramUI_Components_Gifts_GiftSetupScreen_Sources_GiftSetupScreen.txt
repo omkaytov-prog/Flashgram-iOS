@@ -606,19 +606,24 @@ private final class GiftSetupScreenComponent: Component {
                 let completion = component.completion
                 
                 // Flashgram: the balance of this device needs no form from Telegram.
-                let formId: Signal<Int64, SendBotPaymentFormError> = flashgramPaysLocally(accountPeerId: component.context.account.peerId, ton: false) ? .single(0) : BotCheckoutController.InputData.fetch(context: component.context, source: source)
-                |> `catch` { error -> Signal<BotCheckoutController.InputData, SendBotPaymentFormError> in
-                    switch error {
-                    case .disallowedStarGifts:
-                        return .fail(.disallowedStarGift)
-                    case .starGiftsUserLimit:
-                        return .fail(.starGiftUserLimit)
-                    default:
-                        return .fail(.generic)
+                let formId: Signal<Int64, SendBotPaymentFormError>
+                if flashgramPaysLocally(accountPeerId: component.context.account.peerId, ton: false) {
+                    formId = .single(0)
+                } else {
+                    formId = BotCheckoutController.InputData.fetch(context: component.context, source: source)
+                    |> `catch` { error -> Signal<BotCheckoutController.InputData, SendBotPaymentFormError> in
+                        switch error {
+                        case .disallowedStarGifts:
+                            return .fail(.disallowedStarGift)
+                        case .starGiftsUserLimit:
+                            return .fail(.starGiftUserLimit)
+                        default:
+                            return .fail(.generic)
+                        }
                     }
-                }
-                |> map { inputData -> Int64 in
-                    return inputData.form.id
+                    |> map { inputData -> Int64 in
+                        return inputData.form.id
+                    }
                 }
                 let signal = formId
                 |> mapToSignal { formId -> Signal<SendBotPaymentResult, SendBotPaymentFormError> in
