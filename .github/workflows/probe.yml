@@ -12,10 +12,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26-intel, macos-15-intel]
+        os: [macos-26, macos-15, macos-26-intel]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - run: |
           sw_vers || uname -a
           ls -d /Applications/Xcode*.app || true
           df -h /
+          uname -m; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
