@@ -231,6 +231,15 @@ final class FlashgramMenuHost {
         (self.controller?.navigationController as? NavigationController)?.pushViewController(controller)
     }
 
+    func openProfile(_ peer: EnginePeer) {
+        let context = self.context
+        let _ = Task { @MainActor [weak self] in
+            if let controller = await context.sharedContext.makePeerInfoController(context: context, updatedPresentationData: nil, peer: peer, mode: peer.id == context.account.peerId ? .myProfile : .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
+                self?.push(controller)
+            }
+        }
+    }
+
     func present(_ controller: ViewController) {
         self.controller?.present(controller, in: .window(.root))
     }
@@ -326,14 +335,14 @@ final class FlashgramMenuHost {
             let peerId = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(value))
             signal = self.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
         } else {
-            signal = self.context.engine.peers.resolvePeerByName(name: name, referrer: nil)
+            signal = flashgramTimed(self.context.engine.peers.resolvePeerByName(name: name, referrer: nil)
             |> mapToSignal { result -> Signal<EnginePeer?, NoError> in
                 guard case let .result(peer) = result else {
                     return .complete()
                 }
                 return .single(peer)
             }
-            |> take(1)
+            |> take(1), nil)
         }
         self.run(signal, next: { [weak self] peer in
             if let peer {
@@ -343,6 +352,12 @@ final class FlashgramMenuHost {
             }
         })
     }
+}
+
+/// The answer of a request, or `fallback` when Telegram is silent: without a connection it waits for one forever.
+func flashgramTimed<T>(_ signal: Signal<T, NoError>, _ fallback: T) -> Signal<T, NoError> {
+    return signal
+    |> timeout(20.0, queue: Queue.mainQueue(), alternate: .single(fallback))
 }
 
 func flashgramMenuController(context: AccountContext, title: String, rows: @escaping (FlashgramMenuHost, FlashgramMenuRows) -> Void) -> ViewController {

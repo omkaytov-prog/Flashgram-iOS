@@ -34,7 +34,7 @@ flashgramSetCurrentAccount(other); expect(flashgramLocalProfile(other), nil, "pr
 flashgramClearLocalData(accountPeerId: me)
 let file = TelegramMediaFile(fileId: MediaId(namespace: 0, id: 7))
 let gift = StarGift.Gift(id: 1, title: "Cake", file: file, price: 50)
-func deliver(_ g: StarGift, from: PeerId?, to: PeerId, op: String) { let d = FlashgramGiftDelivery(operationId: op, accountPeerId: me, gift: g, senderPeerId: from, recipientPeerId: to, text: "hi", date: 1000, title: "t"); let _ = flashgramDeliverGift(account: account, delivery: d).start() }
+func deliver(_ g: StarGift, from: PeerId?, to: PeerId, op: String) { let d = FlashgramGiftDelivery(operationId: op, accountPeerId: me, gift: g, senderPeerId: from, recipientPeerId: to, text: "hi", date: 1000, title: "t"); let _ = flashgramDeliverGifts(account: account, deliveries: [d]).start() }
 deliver(.generic(gift), from: nil, to: me, op: "a")
 expect(postbox.tx.added.count, 0, "no card without a sender"); expect(flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: me).count, 1, "own gift")
 deliver(.generic(gift), from: other, to: me, op: "b")
@@ -110,6 +110,31 @@ expect(flashgramLoadHiddenGifts(accountPeerId: me).map { $0.key }, ["k1"], "undo
 // drafts
 flashgramSetDraft(accountPeerId: me, "folderTags", "1"); expect(flashgramShowsFolderTags(accountPeerId: me), true, "tags"); expect(flashgramShowsFolderTags(accountPeerId: other), false, "tags of the other account")
 flashgramSetDraftEntries(accountPeerId: me, "replies", [FlashgramDraftEntry(name: "a", text: "b")]); expect(flashgramDraftEntries(accountPeerId: me, "replies").count, 1, "draft list"); flashgramSetDraftEntries(accountPeerId: me, "replies", []); expect(flashgramDraft(accountPeerId: me, "replies"), nil, "empty list goes away")
+// purchases in Telegram's store
+testCatalogue = [.generic(gift)]; flashgramSetLocalGiftsEnabled(true); flashgramSetLocalBalance(accountPeerId: me, ton: false, value: nil)
+let buy = BotPaymentInvoiceSource.starGift(hideName: true, includeUpgrade: false, peerId: other, giftId: 1, text: "", entities: nil)
+expect(testPurchase(account, buy) == nil, true, "the real balance buys for real"); expect(testPurchase(account, .slug("x")) == nil, true, "other payments are Telegram's")
+func purchase(_ s: BotPaymentInvoiceSource) -> String { var r = "nothing"; let _ = testPurchase(account, s)?.start(next: { _ in r = "done" }, error: { _ in r = "error" }); return r }
+flashgramSetLocalBalance(accountPeerId: me, ton: false, value: 60); let hadGifts = flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: other).count
+expect(testPurchase(account, .slug("x")) == nil, true, "other payments stay Telegram's"); expect(purchase(buy), "done", "bought"); expect(flashgramLocalBalance(accountPeerId: me, ton: false), 10, "paid"); expect(flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: other).count, hadGifts + 1, "gift came")
+expect(purchase(buy), "error", "not enough"); expect(flashgramLocalBalance(accountPeerId: me, ton: false), 10, "nothing taken")
+let bought = flashgramLoadOperations(accountPeerId: me).first(where: { $0.title.hasPrefix("Покупка") })!; expect(bought.giftUids.count, 1, "one entry with its gift")
+let _ = flashgramUndoOperation(account: account, operation: bought).start(); expect(flashgramLocalBalance(accountPeerId: me, ton: false), 60, "purchase undone")
+testUnique = nft; expect(purchase(.starGiftResale(slug: "s", toPeerId: other, ton: false, hideName: true, text: nil, entities: nil)), "error", "not for sale")
+let channel = PeerId(namespace: Namespaces.Peer.CloudChannel, id: PeerId.Id._internalFromInt64Value(5)); let cards = postbox.tx.added.count
+deliver(.generic(gift), from: me, to: channel, op: "ch"); expect(postbox.tx.added.count, cards, "no card in a channel"); expect(flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: channel).count, 1, "gift of a channel")
+// series
+flashgramSetLocalBalance(accountPeerId: me, ton: false, value: 0); flashgramAddOperation(FlashgramOperation(uid: "se", accountPeerId: me, kind: .gifts, amount: -100, title: "x", date: 5)); deliver(.generic(gift), from: me, to: other, op: "se")
+flashgramScheduleGifts((1 ... 3).map { FlashgramGiftDelivery(operationId: "se", accountPeerId: me, gift: .generic(gift), senderPeerId: me, recipientPeerId: other, text: nil, date: flashgramNow() + 99 * Int32($0), title: "x") })
+let waitingBefore = flashgramLoadScheduledGifts(accountPeerId: me).count; flashgramStopSeries(accountPeerId: me, operationId: "se")
+expect(flashgramLoadScheduledGifts(accountPeerId: me).count, waitingBefore - 3, "series stopped"); expect(flashgramLocalBalance(accountPeerId: me, ton: false), 75, "rest returned"); expect(entry("se").amount, -25, "price of what came"); expect(entry("se").giftUids.count, 1, "what came stays")
+// order of operations
+let all = flashgramLoadOperations(accountPeerId: me).map { $0.uid }; flashgramOrderOperations(accountPeerId: me, uids: [all[2], all[0]])
+expect(Array(flashgramLoadOperations(accountPeerId: me).map { $0.uid }.prefix(3)), [all[2], all[1], all[0]], "operations moved"); flashgramAddOperation(FlashgramOperation(uid: "new", accountPeerId: me, kind: .stars, amount: 1, title: "x", date: 1)); expect(flashgramLoadOperations(accountPeerId: me)[0].uid, "new", "new one on top"); flashgramOrderOperations(accountPeerId: me, uids: nil); expect(flashgramHasOperationOrder(accountPeerId: me), false, "by date again")
+// every profile has its own limit, and many gifts come together
+let keep = flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: me).count
+let _ = flashgramDeliverGifts(account: account, deliveries: (1 ... 1100).map { FlashgramGiftDelivery(operationId: "many", accountPeerId: me, gift: .generic(gift), senderPeerId: me, recipientPeerId: PeerId(300), text: nil, date: Int32($0), title: "x") }).start()
+expect(flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: PeerId(300)).count, 1000, "limit"); expect(flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: PeerId(300))[0].date, 1100, "the last one on top"); expect(flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: me).count, keep, "other profiles keep theirs")
 // wallet
 flashgramSetWalletAddress(accountPeerId: me, address: "UQx"); expect(flashgramStoredWalletAddress(accountPeerId: me), "UQx", "address")
 flashgramClearLocalData(accountPeerId: me)

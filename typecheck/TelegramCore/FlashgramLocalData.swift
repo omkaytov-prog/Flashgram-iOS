@@ -79,6 +79,7 @@ private final class FlashgramStore<Value: Codable> {
     private let name: String
     private let empty: Value
     private let value = Atomic<Value?>(value: nil)
+    private let waitsForSaving = Atomic<Bool>(value: false)
     private let queue: Queue
 
     init(name: String, empty: Value) {
@@ -113,11 +114,15 @@ private final class FlashgramStore<Value: Codable> {
         let _ = self.value.modify { current -> Value? in
             return f(current ?? self.load())
         }
-        self.queue.async {
-            guard let value = self.value.with({ $0 }), let url = self.url(), let data = try? JSONEncoder().encode(value) else {
-                return
+        // Many changes in a row are written once.
+        if !self.waitsForSaving.swap(true) {
+            self.queue.async {
+                let _ = self.waitsForSaving.swap(false)
+                guard let value = self.value.with({ $0 }), let url = self.url(), let data = try? JSONEncoder().encode(value) else {
+                    return
+                }
+                let _ = try? data.write(to: url, options: .atomic)
             }
-            let _ = try? data.write(to: url, options: .atomic)
         }
         flashgramLocalDataPipe.putNext(Void())
     }
@@ -167,6 +172,9 @@ public struct FlashgramLocalProfile: Codable, Equatable {
     public var boostLevel: Int32?
     /// The channel in the profile; zero hides the real one.
     public var personalChannelId: Int64?
+    /// The real badge or status is not shown.
+    public var hidesVerified: Bool?
+    public var hidesEmojiStatus: Bool?
 
     public init() {
         self.title = ""
@@ -192,6 +200,8 @@ public struct FlashgramLocalProfile: Codable, Equatable {
         self.boosts = nil
         self.boostLevel = nil
         self.personalChannelId = nil
+        self.hidesVerified = nil
+        self.hidesEmojiStatus = nil
     }
 
     public var isEmpty: Bool {
@@ -343,6 +353,26 @@ public func flashgramColorRgb(number: Int32) -> UInt32? {
 
 // MARK: - Gifts
 
+private func flashgramGiftEmoji(_ gift: StarGift.Gift) -> String {
+    for attribute in gift.file.attributes {
+        if case let .Sticker(displayText, _, _) = attribute, !displayText.isEmpty {
+            return displayText
+        } else if case let .CustomEmoji(_, _, alt, _) = attribute, !alt.isEmpty {
+            return alt
+        }
+    }
+    return "🎁"
+}
+
+public func flashgramGiftTitle(_ gift: StarGift) -> String {
+    switch gift {
+    case let .generic(gift):
+        return "\(flashgramGiftEmoji(gift)) \(gift.title ?? "Подарок за \(gift.price) ⭐")"
+    case let .unique(gift):
+        return "💎 \(gift.title) #\(gift.number)"
+    }
+}
+
 public struct FlashgramProfileGift: Codable, Equatable {
     public var uid: String
     public var accountId: Int64
@@ -370,6 +400,7 @@ public struct FlashgramProfileGift: Codable, Equatable {
     }
 }
 
+/// How many local gifts one profile can have.
 public let flashgramProfileGiftsLimit: Int = 1000
 
 private let flashgramProfileGifts = FlashgramStore<[FlashgramProfileGift]>(name: "gifts", empty: [])
@@ -406,7 +437,13 @@ public func flashgramAppendProfileGifts(_ gifts: [FlashgramProfileGift]) -> [Str
             }
             added.append(gift)
         }
-        return Array((added + current).prefix(flashgramProfileGiftsLimit))
+        var counts: [String: Int] = [:]
+        return (added + current).filter { gift in
+            let profileKey = "\(gift.accountId):\(gift.ownerId)"
+            let count = (counts[profileKey] ?? 0) + 1
+            counts[profileKey] = count
+            return count <= flashgramProfileGiftsLimit
+        }
     }
     return added.prefix(flashgramProfileGiftsLimit).map { $0.uid }
 }
@@ -600,6 +637,16 @@ func flashgramProfileGiftStates(accountPeerId: PeerId, ownerPeerId: PeerId, filt
     }
 }
 
+/// The local gift behind an entry of the native grid; nil for a real one.
+public func flashgramProfileGift(_ state: ProfileGiftsContext.State.StarGift, accountPeerId: PeerId, ownerPeerId: PeerId) -> FlashgramProfileGift? {
+    guard state.reference == nil else {
+        return nil
+    }
+    return flashgramLoadProfileGifts(accountPeerId: accountPeerId, ownerPeerId: ownerPeerId).first(where: { gift in
+        return !gift.isHidden && gift.gift == state.gift && gift.date == state.date && gift.text == state.text
+    })
+}
+
 /// A real gift of the account that is not shown on this device.
 public struct FlashgramHiddenGift: Codable, Equatable {
     public var accountId: Int64
@@ -718,6 +765,30 @@ public func flashgramRemoveScheduledGift(uid: String) {
     }
 }
 
+/// The gifts of an operation that have not come yet do not come, and their part of its price returns.
+public func flashgramStopSeries(accountPeerId: PeerId, operationId: String) {
+    let waiting = flashgramLoadScheduledGifts(accountPeerId: accountPeerId).filter { $0.operationId == operationId }.count
+    if waiting == 0 {
+        return
+    }
+    flashgramScheduledGifts.update { current in
+        return current.filter { $0.operationId != operationId }
+    }
+    guard let operation = flashgramLoadOperations(accountPeerId: accountPeerId).first(where: { $0.uid == operationId }), operation.amount != 0 else {
+        return
+    }
+    let returned = -operation.amount / Int64(operation.giftUids.count + waiting) * Int64(waiting)
+    let isGram = operation.kind == .gram
+    if let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: isGram) {
+        flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: isGram, value: max(0, balance + returned))
+    }
+    flashgramUpdateOperation(uid: operationId, { current in
+        var current = current
+        current.amount += returned
+        return current
+    })
+}
+
 public func flashgramUpdateScheduledGift(uid: String, _ f: (FlashgramGiftDelivery) -> FlashgramGiftDelivery) {
     flashgramScheduledGifts.update { current in
         return current.map { $0.uid == uid ? f($0) : $0 }
@@ -725,55 +796,69 @@ public func flashgramUpdateScheduledGift(uid: String, _ f: (FlashgramGiftDeliver
 }
 
 /// Puts the card of a gift into the chat: a local message of this device.
-private func flashgramAddGiftCard(postbox: Postbox, accountPeerId: PeerId, gift: StarGift, senderPeerId: PeerId?, recipientPeerId: PeerId, text: String?, date: Int32) -> Signal<MessageId?, NoError> {
+private func flashgramAddGiftCard(transaction: Transaction, accountPeerId: PeerId, gift: StarGift, senderPeerId: PeerId?, recipientPeerId: PeerId, text: String?, date: Int32) -> MessageId? {
     let isIncoming = recipientPeerId == accountPeerId
-    return postbox.transaction { transaction -> MessageId? in
-        let chatPeerId: PeerId
-        let authorPeerId: PeerId
-        if isIncoming {
-            // Without a sender the gift is only in the profile.
-            guard let senderPeerId else {
-                return nil
-            }
-            chatPeerId = senderPeerId
-            authorPeerId = senderPeerId
-        } else {
-            chatPeerId = recipientPeerId
-            authorPeerId = accountPeerId
-        }
-        guard transaction.getPeer(chatPeerId) != nil else {
+    let chatPeerId: PeerId
+    let authorPeerId: PeerId
+    if isIncoming {
+        // Without a sender the gift is only in the profile.
+        guard let senderPeerId else {
             return nil
         }
-        let actionType: TelegramMediaActionType
-        switch gift {
-        case .generic:
-            actionType = .starGift(gift: gift, convertStars: nil, text: text, entities: nil, nameHidden: false, savedToProfile: false, converted: false, upgraded: false, canUpgrade: false, upgradeStars: nil, isRefunded: false, isPrepaidUpgrade: false, upgradeMessageId: nil, peerId: nil, senderId: authorPeerId, savedId: nil, prepaidUpgradeHash: nil, giftMessageId: nil, upgradeSeparate: false, isAuctionAcquired: false, toPeerId: recipientPeerId, number: nil)
-        case .unique:
-            actionType = .starGiftUnique(gift: gift, isUpgrade: false, isTransferred: false, savedToProfile: false, canExportDate: nil, transferStars: nil, isRefunded: false, isPrepaidUpgrade: false, peerId: nil, senderId: authorPeerId, savedId: nil, resaleAmount: nil, canTransferDate: nil, canResaleDate: nil, dropOriginalDetailsStars: nil, assigned: false, fromOffer: false, canCraftAt: nil, isCrafted: false, text: text, entities: nil, nameHidden: false)
-        }
-        let messageId = generateEphemeralLocalMessageId(peerId: chatPeerId, transaction: transaction, namespace: Namespaces.Message.Local)
-        let isFromOther = authorPeerId != accountPeerId
-        let storeMessage = StoreMessage(id: messageId, customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: date, flags: isFromOther ? [.Incoming] : [], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: authorPeerId, text: "", attributes: [], media: [TelegramMediaAction(action: actionType)])
-        let _ = transaction.addMessages([storeMessage], location: .Random)
-        return messageId
+        chatPeerId = senderPeerId
+        authorPeerId = senderPeerId
+    } else {
+        chatPeerId = recipientPeerId
+        authorPeerId = accountPeerId
     }
+    // A channel gets gifts into its profile, not into its chat.
+    guard chatPeerId.namespace == Namespaces.Peer.CloudUser, transaction.getPeer(chatPeerId) != nil else {
+        return nil
+    }
+    let actionType: TelegramMediaActionType
+    switch gift {
+    case .generic:
+        actionType = .starGift(gift: gift, convertStars: nil, text: text, entities: nil, nameHidden: false, savedToProfile: false, converted: false, upgraded: false, canUpgrade: false, upgradeStars: nil, isRefunded: false, isPrepaidUpgrade: false, upgradeMessageId: nil, peerId: nil, senderId: authorPeerId, savedId: nil, prepaidUpgradeHash: nil, giftMessageId: nil, upgradeSeparate: false, isAuctionAcquired: false, toPeerId: recipientPeerId, number: nil)
+    case .unique:
+        actionType = .starGiftUnique(gift: gift, isUpgrade: false, isTransferred: false, savedToProfile: false, canExportDate: nil, transferStars: nil, isRefunded: false, isPrepaidUpgrade: false, peerId: nil, senderId: authorPeerId, savedId: nil, resaleAmount: nil, canTransferDate: nil, canResaleDate: nil, dropOriginalDetailsStars: nil, assigned: false, fromOffer: false, canCraftAt: nil, isCrafted: false, text: text, entities: nil, nameHidden: false)
+    }
+    let messageId = generateEphemeralLocalMessageId(peerId: chatPeerId, transaction: transaction, namespace: Namespaces.Message.Local)
+    let isFromOther = authorPeerId != accountPeerId
+    let storeMessage = StoreMessage(id: messageId, customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: date, flags: isFromOther ? [.Incoming] : [], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: authorPeerId, text: "", attributes: [], media: [TelegramMediaAction(action: actionType)])
+    let _ = transaction.addMessages([storeMessage], location: .Random)
+    return messageId
 }
 
-/// Puts the gift into the recipient's local profile and its card into the chat. The card is a local message of this
-/// device; nothing is bought, paid or sent.
-func flashgramDeliverGift(postbox: Postbox, accountPeerId: PeerId, delivery: FlashgramGiftDelivery) -> Signal<Void, NoError> {
-    let recipientPeerId = PeerId(delivery.recipientId)
-    let senderPeerId = delivery.senderId.flatMap { PeerId($0) }
-    return flashgramAddGiftCard(postbox: postbox, accountPeerId: accountPeerId, gift: delivery.gift, senderPeerId: senderPeerId, recipientPeerId: recipientPeerId, text: delivery.text, date: delivery.date)
-    |> map { messageId -> Void in
-        let giftUids = flashgramAppendProfileGifts([FlashgramProfileGift(accountPeerId: accountPeerId, ownerPeerId: recipientPeerId, gift: delivery.gift, date: delivery.date, senderPeerId: recipientPeerId == accountPeerId ? senderPeerId : accountPeerId, text: delivery.text)])
-        flashgramRecordGifts(operationId: delivery.operationId, accountPeerId: accountPeerId, title: delivery.title, date: delivery.date, giftUids: giftUids, messageIds: messageId.flatMap { [$0] } ?? [])
+/// Puts the gifts into the local profiles of their recipients and their cards into the chats. The cards are local
+/// messages of this device; nothing is bought, paid or sent.
+func flashgramDeliverGifts(postbox: Postbox, accountPeerId: PeerId, deliveries: [FlashgramGiftDelivery]) -> Signal<Void, NoError> {
+    return postbox.transaction { transaction -> [MessageId?] in
+        return deliveries.map { delivery in
+            return flashgramAddGiftCard(transaction: transaction, accountPeerId: accountPeerId, gift: delivery.gift, senderPeerId: delivery.senderId.flatMap { PeerId($0) }, recipientPeerId: PeerId(delivery.recipientId), text: delivery.text, date: delivery.date)
+        }
+    }
+    |> map { messageIds -> Void in
+        var operationIds: [String] = []
+        for delivery in deliveries where !operationIds.contains(delivery.operationId) {
+            operationIds.append(delivery.operationId)
+        }
+        for operationId in operationIds {
+            let items = zip(deliveries, messageIds).filter { $0.0.operationId == operationId }
+            // The last one is on top.
+            let gifts = items.reversed().map { item -> FlashgramProfileGift in
+                let delivery = item.0
+                let recipientPeerId = PeerId(delivery.recipientId)
+                return FlashgramProfileGift(accountPeerId: accountPeerId, ownerPeerId: recipientPeerId, gift: delivery.gift, date: delivery.date, senderPeerId: recipientPeerId == accountPeerId ? delivery.senderId.flatMap { PeerId($0) } : accountPeerId, text: delivery.text)
+            }
+            let giftUids = flashgramAppendProfileGifts(gifts)
+            flashgramRecordGifts(operationId: operationId, accountPeerId: accountPeerId, title: items[0].0.title, date: items[0].0.date, giftUids: giftUids, messageIds: items.compactMap { $0.1 })
+        }
         return Void()
     }
 }
 
-public func flashgramDeliverGift(account: Account, delivery: FlashgramGiftDelivery) -> Signal<Void, NoError> {
-    return flashgramDeliverGift(postbox: account.postbox, accountPeerId: account.peerId, delivery: delivery)
+public func flashgramDeliverGifts(account: Account, deliveries: [FlashgramGiftDelivery]) -> Signal<Void, NoError> {
+    return flashgramDeliverGifts(postbox: account.postbox, accountPeerId: account.peerId, deliveries: deliveries)
 }
 
 /// Delivers the gifts whose time has come, also those that came due while the app was closed.
@@ -789,7 +874,7 @@ func managedFlashgramScheduledGifts(postbox: Postbox, accountPeerId: PeerId) -> 
         flashgramScheduledGifts.update { current in
             return current.filter { !dueUids.contains($0.uid) }
         }
-        return combineLatest(due.map { flashgramDeliverGift(postbox: postbox, accountPeerId: accountPeerId, delivery: $0) }).start(completed: {
+        return flashgramDeliverGifts(postbox: postbox, accountPeerId: accountPeerId, deliveries: due).start(completed: {
             subscriber.putCompletion()
         })
     }
@@ -842,9 +927,46 @@ public struct FlashgramOperation: Codable, Equatable {
 
 private let flashgramOperations = FlashgramStore<[FlashgramOperation]>(name: "operations", empty: [])
 
+private func flashgramOperationOrderKey(_ accountPeerId: PeerId) -> String {
+    return "flashgram.operationOrder.\(accountPeerId.toInt64())"
+}
+
+/// The newest first, or in the user's own order with those added after it on top.
 public func flashgramLoadOperations(accountPeerId: PeerId) -> [FlashgramOperation] {
     let accountId = accountPeerId.toInt64()
-    return flashgramOperations.get().filter { $0.accountId == accountId }.sorted(by: { $0.date > $1.date })
+    let operations = flashgramOperations.get().filter { $0.accountId == accountId }.sorted(by: { $0.date > $1.date })
+    guard let order = UserDefaults.standard.stringArray(forKey: flashgramOperationOrderKey(accountPeerId)) else {
+        return operations
+    }
+    var places: [String: Int] = [:]
+    for (index, uid) in order.enumerated() {
+        places[uid] = index
+    }
+    let ordered = operations.filter { places[$0.uid] != nil }.sorted(by: { (places[$0.uid] ?? 0) < (places[$1.uid] ?? 0) })
+    return operations.filter { places[$0.uid] == nil } + ordered
+}
+
+public func flashgramHasOperationOrder(accountPeerId: PeerId) -> Bool {
+    return UserDefaults.standard.stringArray(forKey: flashgramOperationOrderKey(accountPeerId)) != nil
+}
+
+/// Puts the operations in the given order into the places they take in the history; nil returns the order by date.
+public func flashgramOrderOperations(accountPeerId: PeerId, uids: [String]?) {
+    if let uids {
+        var order = flashgramLoadOperations(accountPeerId: accountPeerId).map { $0.uid }
+        let places = order.indices.filter { uids.contains(order[$0]) }
+        let known = uids.filter { order.contains($0) }
+        guard known.count == places.count else {
+            return
+        }
+        for (place, uid) in zip(places, known) {
+            order[place] = uid
+        }
+        UserDefaults.standard.set(order, forKey: flashgramOperationOrderKey(accountPeerId))
+    } else {
+        UserDefaults.standard.removeObject(forKey: flashgramOperationOrderKey(accountPeerId))
+    }
+    flashgramLocalDataPipe.putNext(Void())
 }
 
 public func flashgramAddOperation(_ operation: FlashgramOperation) {
@@ -941,12 +1063,11 @@ public func flashgramChangeGifts(account: Account, operation: FlashgramOperation
     }
     return removeCards
     |> mapToSignal { _ -> Signal<[MessageId?], NoError> in
-        if changed.isEmpty {
-            return .single([])
+        return postbox.transaction { transaction -> [MessageId?] in
+            return changed.map { gift in
+                return flashgramAddGiftCard(transaction: transaction, accountPeerId: accountPeerId, gift: gift.gift, senderPeerId: senderPeerId, recipientPeerId: recipientPeerId, text: text, date: gift.date)
+            }
         }
-        return combineLatest(changed.map { gift in
-            return flashgramAddGiftCard(postbox: postbox, accountPeerId: accountPeerId, gift: gift.gift, senderPeerId: senderPeerId, recipientPeerId: recipientPeerId, text: text, date: gift.date)
-        })
     }
     |> map { messageIds -> Void in
         flashgramUpdateOperation(uid: operation.uid, { current in
@@ -1202,6 +1323,7 @@ public func flashgramClearLocalData(accountPeerId: PeerId) {
     flashgramWalletCards.update { $0.filter { $0.key != "\(accountId)" } }
     flashgramDrafts.update { $0.filter { $0.key != "\(accountId)" } }
     UserDefaults.standard.removeObject(forKey: flashgramHidesRealGiftsKey(accountPeerId))
+    UserDefaults.standard.removeObject(forKey: flashgramOperationOrderKey(accountPeerId))
     flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: false, value: nil)
     flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: true, value: nil)
 }

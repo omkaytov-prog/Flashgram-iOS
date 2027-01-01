@@ -78,6 +78,10 @@ func flashgramProfileEditorController(context: AccountContext, peer: EnginePeer)
         let profile = flashgramLocalProfile(peerId) ?? FlashgramLocalProfile()
         let real = "как в Telegram"
 
+        rows.button("open", "Открыть профиль", { [weak host] in
+            host?.openProfile(peer)
+        })
+
         rows.header("Значки")
         if isUser {
             rows.toggle("premium", "Telegram Premium", profile.premiumBadge, { value in
@@ -87,7 +91,12 @@ func flashgramProfileEditorController(context: AccountContext, peer: EnginePeer)
         rows.toggle("verified", "Галочка Telegram", profile.verified, { value in
             update { $0.verified = value }
         })
-        rows.link("status", "Эмодзи-статус", profile.emojiStatus == nil ? real : "изменён", { [weak host] in
+        if peer.isVerified && !profile.verified || profile.hidesVerified == true {
+            rows.toggle("hidesVerified", "Скрыть настоящую галочку", profile.hidesVerified == true, { value in
+                update { $0.hidesVerified = value ? true : nil }
+            })
+        }
+        rows.link("status", "Эмодзи-статус", profile.emojiStatus != nil ? "изменён" : (profile.hidesEmojiStatus == true ? "убран" : real), { [weak host] in
             host?.choose("Эмодзи-статус", [
                 (title: "Взять у другого профиля", isDestructive: false, action: {
                     host?.pickPeer("Чей статус взять") { source in
@@ -95,11 +104,23 @@ func flashgramProfileEditorController(context: AccountContext, peer: EnginePeer)
                             host?.message("У этого профиля нет эмодзи-статуса.")
                             return
                         }
-                        update { $0.emojiStatus = PeerEmojiStatus(content: emojiStatus.content, expirationDate: nil) }
+                        update {
+                            $0.emojiStatus = PeerEmojiStatus(content: emojiStatus.content, expirationDate: nil)
+                            $0.hidesEmojiStatus = nil
+                        }
+                    }
+                }),
+                (title: "Убрать статус", isDestructive: false, action: {
+                    update {
+                        $0.emojiStatus = nil
+                        $0.hidesEmojiStatus = true
                     }
                 }),
                 (title: "Вернуть настоящий", isDestructive: true, action: {
-                    update { $0.emojiStatus = nil }
+                    update {
+                        $0.emojiStatus = nil
+                        $0.hidesEmojiStatus = nil
+                    }
                 })
             ])
         })

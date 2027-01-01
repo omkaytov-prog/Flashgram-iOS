@@ -3,7 +3,7 @@ import Postbox
 import SwiftSignalKit
 public struct Namespaces {
     public struct Message { public static let Cloud: Int32 = 0; public static let Local: Int32 = 1 }
-    public struct Peer { public static let CloudUser = PeerId.Namespace._internalFromInt32Value(0) }
+    public struct Peer { public static let CloudUser = PeerId.Namespace._internalFromInt32Value(0); public static let CloudChannel = PeerId.Namespace._internalFromInt32Value(2) }
 }
 public struct StringStub {}
 public final class MessageTextEntity: Codable, Equatable { public static func ==(a: MessageTextEntity, b: MessageTextEntity) -> Bool { return true } }
@@ -12,10 +12,10 @@ public struct StickerMaskCoords {}
 public enum TelegramMediaFileAttribute { case FileName(fileName: String); case Sticker(displayText: String, packReference: StickerPackReference?, maskData: StickerMaskCoords?); case CustomEmoji(isPremium: Bool, isSingleColor: Bool, alt: String, packReference: StickerPackReference?) }
 public final class TelegramMediaFile: Media, Codable, Equatable { public let fileId: MediaId; public init(fileId: MediaId) { self.fileId = fileId }; public var attributes: [TelegramMediaFileAttribute] { return [] }; public static func ==(a: TelegramMediaFile, b: TelegramMediaFile) -> Bool { return true } }
 public struct StarsAmount: Equatable, Codable { public var value: Int64; public var nanos: Int32; public init(value: Int64, nanos: Int32) { self.value = value; self.nanos = nanos } }
-public struct CurrencyAmount: Equatable, Codable { public var amount: StarsAmount }
+public struct CurrencyAmount: Equatable, Codable { public enum Currency: Int32, Codable { case stars = 0; case ton = 1 }; public var amount: StarsAmount; public var currency: Currency; public init(amount: StarsAmount, currency: Currency) { self.amount = amount; self.currency = currency } }
 public struct PeerCollectibleColor: Equatable, Codable {}
 public enum StarGift: Equatable, Codable {
-    public struct Gift: Equatable, Codable { public let id: Int64; public let title: String?; public let file: TelegramMediaFile; public let price: Int64; public init(id: Int64, title: String?, file: TelegramMediaFile, price: Int64) { self.id = id; self.title = title; self.file = file; self.price = price } }
+    public struct Gift: Equatable, Codable { public let id: Int64; public let title: String?; public let file: TelegramMediaFile; public let price: Int64; public var upgradeStars: Int64? { return 25 }; public init(id: Int64, title: String?, file: TelegramMediaFile, price: Int64) { self.id = id; self.title = title; self.file = file; self.price = price } }
     public struct UniqueGift: Equatable, Codable {
         public struct Flags: OptionSet { public var rawValue: Int32; public init(rawValue: Int32) { self.rawValue = rawValue } }
         public enum Attribute: Equatable, Codable {
@@ -30,8 +30,8 @@ public enum StarGift: Equatable, Codable {
         public enum Owner: Equatable, Codable { case peerId(EnginePeer.Id); case name(String); case address(String) }
         public struct Availability: Equatable, Codable { public let issued: Int32; public let total: Int32; public init(issued: Int32, total: Int32) { self.issued = issued; self.total = total } }
         public let id: Int64; public let giftId: Int64; public let title: String; public let number: Int32; public let slug: String; public let owner: Owner?; public let attributes: [Attribute]; public let availability: Availability
-        public let releasedBy: EnginePeer.Id?; public let valueAmount: Int64?; public let valueCurrency: String?; public let valueUsdAmount: Int64?; public let peerColor: PeerCollectibleColor?
-        public init(id: Int64, giftId: Int64, title: String, number: Int32, slug: String, owner: Owner?, attributes: [Attribute], availability: Availability, giftAddress: String?, resellAmounts: [CurrencyAmount]?, resellForTonOnly: Bool, releasedBy: EnginePeer.Id?, valueAmount: Int64?, valueCurrency: String?, valueUsdAmount: Int64?, flags: Flags, themePeerId: EnginePeer.Id?, peerColor: PeerCollectibleColor?, hostPeerId: EnginePeer.Id?, minOfferStars: Int64?, minOfferNanotons: Int64? = nil, feeBps: Int32? = nil, craftChancePermille: Int32?) { self.id = id; self.giftId = giftId; self.title = title; self.number = number; self.slug = slug; self.owner = owner; self.attributes = attributes; self.availability = availability; self.releasedBy = releasedBy; self.valueAmount = valueAmount; self.valueCurrency = valueCurrency; self.valueUsdAmount = valueUsdAmount; self.peerColor = peerColor }
+        public let releasedBy: EnginePeer.Id?; public let valueAmount: Int64?; public let valueCurrency: String?; public let valueUsdAmount: Int64?; public let resellAmounts: [CurrencyAmount]?; public let peerColor: PeerCollectibleColor?
+        public init(id: Int64, giftId: Int64, title: String, number: Int32, slug: String, owner: Owner?, attributes: [Attribute], availability: Availability, giftAddress: String?, resellAmounts: [CurrencyAmount]?, resellForTonOnly: Bool, releasedBy: EnginePeer.Id?, valueAmount: Int64?, valueCurrency: String?, valueUsdAmount: Int64?, flags: Flags, themePeerId: EnginePeer.Id?, peerColor: PeerCollectibleColor?, hostPeerId: EnginePeer.Id?, minOfferStars: Int64?, minOfferNanotons: Int64? = nil, feeBps: Int32? = nil, craftChancePermille: Int32?) { self.id = id; self.resellAmounts = resellAmounts; self.giftId = giftId; self.title = title; self.number = number; self.slug = slug; self.owner = owner; self.attributes = attributes; self.availability = availability; self.releasedBy = releasedBy; self.valueAmount = valueAmount; self.valueCurrency = valueCurrency; self.valueUsdAmount = valueUsdAmount; self.peerColor = peerColor }
     }
     case generic(StarGift.Gift)
     case unique(StarGift.UniqueGift)
@@ -47,7 +47,7 @@ public final class ProfileGiftsContext {
     public enum Sorting: Equatable { case date; case value }
     public struct State: Equatable {
         public struct StarGift: Equatable, Codable {
-            public let gift: TelegramCore.StarGift; public let reference: StarGiftReference?; public let date: Int32
+            public let gift: TelegramCore.StarGift; public let reference: StarGiftReference?; public let date: Int32; public let text: String?
             public init(gift: TelegramCore.StarGift, reference: StarGiftReference?, fromPeer: EnginePeer?, date: Int32, text: String?, entities: [MessageTextEntity]?, nameHidden: Bool, savedToProfile: Bool, pinnedToTop: Bool, convertStars: Int64?, canUpgrade: Bool, canExportDate: Int32?, upgradeStars: Int64?, transferStars: Int64?, canTransferDate: Int32?, canResaleDate: Int32?, collectionIds: [Int32]?, prepaidUpgradeHash: String?, upgradeSeparate: Bool, dropOriginalDetailsStars: Int64?, number: Int32?, isRefunded: Bool, canCraftAt: Int32?) { fatalError() }
         }
         public enum DataState: Equatable { case loading; case ready(canLoadMore: Bool, nextOffset: String?) }
@@ -122,6 +122,7 @@ public enum EnginePeer: Equatable {
 public extension EnginePeer {
     init(_ peer: Peer) { fatalError() }
     var addressName: String? { return nil }
+    var isVerified: Bool { return false }
     var usernames: [TelegramPeerUsername] { return [] }
     var nameColor: PeerColor? { return nil }
     var verificationIconFileId: Int64? { return nil }
@@ -132,6 +133,15 @@ public extension EnginePeer {
 }
 extension EnginePeer: Codable { public init(from decoder: Decoder) throws { fatalError() }; public func encode(to encoder: Encoder) throws {} }
 public final class Account { public let peerId: PeerId; public let postbox: Postbox; public init(peerId: PeerId, postbox: Postbox) { self.peerId = peerId; self.postbox = postbox } }
+public enum BotPaymentInvoiceSource { case slug(String); case starGift(hideName: Bool, includeUpgrade: Bool, peerId: EnginePeer.Id, giftId: Int64, text: String?, entities: [MessageTextEntity]?); case starGiftResale(slug: String, toPeerId: EnginePeer.Id, ton: Bool, hideName: Bool, text: String?, entities: [MessageTextEntity]?) }
+public enum SendBotPaymentResult { case done(receiptMessageId: MessageId?, subscriptionPeerId: PeerId?, uniqueStarGift: ProfileGiftsContext.State.StarGift?); case externalVerificationRequired(url: String) }
+public enum SendBotPaymentFormError { case generic; case serverProvided(String) }
+public final class StarGiftsList { public let items: [StarGift]; init(items: [StarGift]) { self.items = items } }
+public var testCatalogue: [StarGift] = []; public var testUnique: StarGift.UniqueGift?
+func _internal_cachedStarGifts(postbox: Postbox) -> Signal<StarGiftsList?, NoError> { return .single(StarGiftsList(items: testCatalogue)) }
+func _internal_getUniqueStarGift(account: Account, slug: String) -> Signal<StarGift.UniqueGift, GetUniqueStarGiftError> { return testUnique.flatMap { .single($0) } ?? .fail(.generic) }
+public func testPurchase(_ account: Account, _ source: BotPaymentInvoiceSource) -> Signal<SendBotPaymentResult, SendBotPaymentFormError>? { return flashgramLocalPurchase(account: account, source: source) }
+extension Peer { var debugDisplayTitle: String { return "Name" } }
 public enum GetUniqueStarGiftError { case generic }
 public enum ResolvePeerResult { case progress; case result(EnginePeer?) }
 public protocol TelegramEngineDataItem { associatedtype Result }

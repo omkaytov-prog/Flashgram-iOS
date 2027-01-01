@@ -110,7 +110,13 @@ private func flashgramAddBalanceRows(context: AccountContext, host: FlashgramMen
             return nil
         })
     })
-    for operation in flashgramLoadOperations(accountPeerId: accountPeerId).filter({ $0.kind == kind }).sorted(by: { $0.date > $1.date }) {
+    let operations = flashgramLoadOperations(accountPeerId: accountPeerId).filter { $0.kind == kind }
+    if operations.count > 1 {
+        rows.button("\(id)Order", "Порядок операций…", { [weak host] in
+            host?.push(flashgramOperationOrderController(context: context, contains: { $0.kind == kind }))
+        })
+    }
+    for operation in operations {
         let uid = operation.uid
         rows.link(uid, operation.title, "\(flashgramSignedAmountText(operation.amount, ton: ton)) · \(flashgramDateText(operation.date))", { [weak host] in
             host?.push(flashgramOperationController(context: context, uid: uid))
