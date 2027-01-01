@@ -1,0 +1,131 @@
+diff --git a/submodules/PasscodeCore/Sources/Passcode.swift b/submodules/PasscodeCore/Sources/Passcode.swift
+index 549dd26c..b63f2de1 100644
+--- a/submodules/PasscodeCore/Sources/Passcode.swift
++++ b/submodules/PasscodeCore/Sources/Passcode.swift
+@@ -30,6 +30,9 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+     private var configuration: PasscodeConfiguration?
+     private var resolvePrivateAccessGroup: (() -> String?)?
+     private var resolvedPrivateAccessGroup: String?
++    #if os(iOS)
++    private var appGroupAvailable: Bool?
++    #endif
+ 
+     init() {
+         
+@@ -73,9 +76,26 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+         self.mutex.lock()
+         defer { self.mutex.unlock() }
+         guard let configuration = self.configuration else { throw PasscodeError.unavailable }
++        #if os(iOS)
++        // Flashgram: free signing has no App Groups, and the keychain refuses a group the app is not entitled to, so the
++        // app passcode could not be set. Keep it in the app's private keychain group; no extension could share it anyway.
++        if configuration.processRole == .mainApp, !self.isAppGroupAvailable(configuration.appGroupIdentifier) {
++            return try self.lockedPrivateAccessGroup(configuration)
++        }
++        #endif
+         return configuration.appGroupIdentifier
+     }
+ 
++    #if os(iOS)
++    // Called with `mutex` held.
++    private func isAppGroupAvailable(_ identifier: String) -> Bool {
++        if let value = self.appGroupAvailable { return value }
++        let value = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier) != nil
++        self.appGroupAvailable = value
++        return value
++    }
++    #endif
++
+     func biometricKeychainService() throws -> String {
+         self.mutex.lock()
+         defer { self.mutex.unlock() }
+@@ -90,6 +110,11 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+         self.mutex.lock()
+         defer { self.mutex.unlock() }
+         guard let configuration = self.configuration, configuration.processRole == .mainApp else { throw PasscodeError.unavailable }
++        return try self.lockedPrivateAccessGroup(configuration)
++    }
++
++    // Called with `mutex` held.
++    private func lockedPrivateAccessGroup(_ configuration: PasscodeConfiguration) throws -> String {
+         if let group = self.resolvedPrivateAccessGroup { return group }
+         guard let group = self.resolvePrivateAccessGroup?(), !group.isEmpty else {
+             throw PasscodeError.unavailable
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index 59a28d48..8d70e7ed 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -308,7 +308,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         let appGroupName = "group.\(baseAppBundleId)"
+ 
+         let configuration = URLSessionConfiguration.background(withIdentifier: identifier)
+-        configuration.sharedContainerIdentifier = appGroupName
++        // Flashgram: naming a shared container the app has no entitlement for makes every background transfer fail.
++        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName) != nil {
++            configuration.sharedContainerIdentifier = appGroupName
++        }
+         configuration.isDiscretionary = false
+         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
+         self.urlSessions.append(session)
+@@ -967,7 +970,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+                 }
+             })
+         }, requestSiriAuthorization: { completion in
+-            if #available(iOS 10, *) {
++            // Flashgram: without the Siri entitlement (free signing has none) INPreferences raises an exception here.
++            if #available(iOS 10, *), buildConfig.isSiriEnabled {
+                 INPreferences.requestSiriAuthorization { status in
+                     if case .authorized = status {
+                         completion(true)
+@@ -1740,7 +1744,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         self.maybeCheckForUpdates()
+         
+         if #available(iOS 13.0, *) {
+-            let cleanupTaskId = "\(baseAppBundleId).cleanup"
++            let cleanupTaskId = "\(flashgramBackgroundTaskIdentifierPrefix(baseAppBundleId: baseAppBundleId)).cleanup"
+             
+             BGTaskScheduler.shared.register(forTaskWithIdentifier: cleanupTaskId, using: DispatchQueue.main) { task in
+                 Logger.shared.log("App \(self.episodeId)", "Executing cleanup task")
+diff --git a/submodules/TelegramUI/Sources/SharedWakeupManager.swift b/submodules/TelegramUI/Sources/SharedWakeupManager.swift
+index 0e41f694..281812f8 100644
+--- a/submodules/TelegramUI/Sources/SharedWakeupManager.swift
++++ b/submodules/TelegramUI/Sources/SharedWakeupManager.swift
+@@ -10,6 +10,20 @@ import UniversalMediaPlayer
+ import TelegramAudio
+ import TelegramPresentationData
+ 
++// Flashgram: the system accepts only the background task identifiers listed in Info.plist. Sideloading tools append a
++// team suffix to the bundle id but leave that list as it was, so take the prefix from the list when they differ.
++func flashgramBackgroundTaskIdentifierPrefix(baseAppBundleId: String) -> String {
++    let suffix = ".cleanup"
++    let permitted = (Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String]) ?? []
++    if permitted.contains(baseAppBundleId + suffix) {
++        return baseAppBundleId
++    }
++    if let identifier = permitted.first(where: { $0.hasSuffix(suffix) }) {
++        return String(identifier.dropLast(suffix.count))
++    }
++    return baseAppBundleId
++}
++
+ private struct AccountTasks {
+     let stateSynchronization: Bool
+     let importantTasks: AccountRunningImportantTasks
+@@ -550,7 +564,7 @@ public final class SharedWakeupManager {
+         }
+         
+         let baseAppBundleId = Bundle.main.bundleIdentifier!
+-        let uploadTaskId = "\(baseAppBundleId).upload.message\(self.nextBackgroundProcessingTaskId)"
++        let uploadTaskId = "\(flashgramBackgroundTaskIdentifierPrefix(baseAppBundleId: baseAppBundleId)).upload.message\(self.nextBackgroundProcessingTaskId)"
+         self.nextBackgroundProcessingTaskId += 1
+         self.backgroundProcessingTaskProgressByKey = [:]
+         self.backgroundProcessingTaskLaunched = false
+@@ -726,7 +740,7 @@ public final class SharedWakeupManager {
+         }
+         
+         let baseAppBundleId = Bundle.main.bundleIdentifier!
+-        let uploadTaskId = "\(baseAppBundleId).upload.story\(self.nextBackgroundStoryProcessingTaskId)"
++        let uploadTaskId = "\(flashgramBackgroundTaskIdentifierPrefix(baseAppBundleId: baseAppBundleId)).upload.story\(self.nextBackgroundStoryProcessingTaskId)"
+         self.nextBackgroundStoryProcessingTaskId += 1
+         self.backgroundStoryProcessingTaskProgressByKey = [:]
+         self.backgroundStoryProcessingTaskLaunched = false

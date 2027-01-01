@@ -18,9 +18,9 @@ on:
         type: boolean
         default: true
       simulator:
-        description: 'Build for the simulator and test the launch'
+        description: 'Also build for the simulator (its launch test cannot pass on an Intel runner)'
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -97,6 +97,7 @@ jobs:
           done
           if [ "$ok" != "1" ]; then echo "::error::submodule update failed after retries"; exit 1; fi
           git rev-parse HEAD > "$RUNNER_TEMP/upstream-commit.txt"
+          python3 "$GITHUB_WORKSPACE/flashgram/scripts/adapt_toolchain.py" --src .
           df -h /
 
       - name: Adapt build for the Intel host
@@ -153,19 +154,34 @@ jobs:
         run: |
           python3 flashgram/scripts/refresh_profiles.py --src /Users/Shared/telegram-ios
 
-      - name: Build
+      # What earlier builds compiled. Bazel reuses whatever has not changed since, so only the first build is a full one.
+      - name: Restore the compile cache
         if: steps.want.outputs.run == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: /Users/Shared/bazel-disk-cache
+          key: bazel-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bazel-${{ matrix.target }}-
+
+      - name: Build
+        id: build
+        if: steps.want.outputs.run == 'true'
+        # Ends before the job's own limit, so that what was compiled is still saved.
+        timeout-minutes: 300
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -x
+          mkdir -p /Users/Shared/bazel-disk-cache
+          du -sh /Users/Shared/bazel-disk-cache
+          touch "$RUNNER_TEMP/build-start"
           cd /Users/Shared/telegram-ios
-          # Debug (-c dbg) rather than release (-c opt): the Xcode 26.6 Swift optimizer crashes with an
-          # internal compiler error on release-13.5 sources under -c opt (hit ShareScreen / RichTextEngineEditor,
-          # a different module each run — a non-deterministic optimizer ICE). -c dbg disables the optimizer, so
-          # the build completes; the app is functionally identical, just unoptimized, which is fine for sideload.
-          if [ "$TARGET" = "device" ]; then CONFIG=debug_arm64; else CONFIG=debug_sim_arm64; fi
-          BUILD_NUMBER=$((100000 + GITHUB_RUN_NUMBER))
+          # A release build with the Swift optimizer off (scripts/adapt_toolchain.py, patch 019): the Xcode 26.6
+          # one crashes on these sources. Not a debug build: there every assert() stops the app and the code
+          # under #if DEBUG behaves differently.
+          if [ "$TARGET" = "device" ]; then CONFIG=release_arm64; else CONFIG=release_sim_arm64; fi
+          # The same number in every build, so that it cannot make Bazel rebuild anything.
+          BUILD_NUMBER=100100
           # Provide bazel ourselves. versions.json pins the sha256 of the arm64 bazel, so on an
           # Intel host locate_bazel downloads the x86_64 binary, sees a different sha, deletes it
           # and crashes. Passing --bazel skips that integrity-checked download entirely.
@@ -179,11 +195,32 @@ jobs:
             --overrideBazelVersion \
             --overrideXcodeVersion \
             --bazelUserRoot="/private/var/tmp/_bazel_flashgram" \
+            --cacheDir=/Users/Shared/bazel-disk-cache \
             build \
             --configurationPath="$RUNNER_TEMP/flashgram-configuration.json" \
             --codesigningInformationPath=build-system/fake-codesigning \
             --configuration="$CONFIG" \
             --buildNumber="$BUILD_NUMBER"
+
+      - name: Clean the compile cache
+        id: clean
+        if: always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure')
+        env:
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          # The repository is public: nothing with the API hash in it may be saved.
+          UNUSED=""
+          if [ "$OUTCOME" = "success" ]; then UNUSED="--unused-since $RUNNER_TEMP/build-start"; fi
+          python3 flashgram/scripts/scrub_cache.py --cache /Users/Shared/bazel-disk-cache $UNUSED
+
+      - name: Save the compile cache
+        if: always() && steps.clean.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /Users/Shared/bazel-disk-cache
+          key: bazel-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Collect IPA
         if: steps.want.outputs.run == 'true' && matrix.target == 'device'

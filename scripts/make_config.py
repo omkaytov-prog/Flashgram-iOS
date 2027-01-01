@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Write the build configuration for an unsigned Flashgram IPA.
 
-Takes upstream build-system/appstore-configuration.json and replaces only
+Takes upstream build-system/appstore-configuration.json and replaces
 api_id and api_hash with the values from the environment variables
 TG_API_ID and TG_API_HASH (GitHub Actions Secrets). The values are never printed.
+
+It also turns off iCloud and Siri. Both need entitlements that a free Apple ID
+cannot sign, and the app does not survive using them without: with iCloud on,
+the first CloudKit call (a backup way to find Telegram's servers, made at launch)
+stops the app at once.
 
 bundle_id and team_id stay as upstream on purpose: the build uses the
 fake codesigning profiles shipped with Telegram-iOS, which only match them.
@@ -53,6 +58,8 @@ def main():
 
     config['api_id'] = api_id
     config['api_hash'] = api_hash
+    config['enable_icloud'] = False
+    config['enable_siri'] = False
 
     fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
