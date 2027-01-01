@@ -3,7 +3,7 @@
 
 Changes (all checked, the script stops if the source does not look as expected):
   1. App display name in Telegram/BUILD (the two CFBundleDisplayName entries).
-  2. Removes the alternate app icons (they are Telegram logos).
+  2. Replaces the alternate app icons (they are Telegram logos) with our own.
   3. Replaces the main app icon (Telegram.icon) with our own glyph, shape and colors.
   4. Replaces the word "Telegram" in the permission texts (InfoPlist.strings).
 
@@ -37,7 +37,7 @@ def load_branding(path):
     return data
 
 
-def patch_build_file(build_path, app_name):
+def patch_build_file(build_path, app_name, alternate_icons):
     with open(build_path, encoding='utf-8') as f:
         text = f.read()
 
@@ -47,13 +47,14 @@ def patch_build_file(build_path, app_name):
         fail('expected 2 CFBundleDisplayName entries in Telegram/BUILD, found {}'.format(count))
 
     alt_pattern = re.compile(r'alternate_icon_folders = \[[^\]]*\]', re.S)
-    text, alt_count = alt_pattern.subn('alternate_icon_folders = []', text, count=1)
+    folders = 'alternate_icon_folders = [\n' + ''.join('    "{}",\n'.format(name) for name in alternate_icons) + ']'
+    text, alt_count = alt_pattern.subn(lambda m: folders, text, count=1)
     if alt_count != 1:
         fail('alternate_icon_folders list not found in Telegram/BUILD')
 
     with open(build_path, 'w', encoding='utf-8') as f:
         f.write(text)
-    print('apply_branding: display name set, alternate icons removed')
+    print('apply_branding: display name set, {} alternate icons'.format(len(alternate_icons)))
 
 
 def patch_icon(src, repo_root, icon_cfg):
@@ -86,6 +87,20 @@ def patch_icon(src, repo_root, icon_cfg):
     with open(icon_json_path, 'w', encoding='utf-8') as f:
         json.dump(icon, f, indent=2)
     print('apply_branding: app icon replaced')
+
+
+def copy_alternate_icons(src, repo_root, icon_cfg):
+    names = list(icon_cfg['alternate'])
+    for name in names:
+        if not re.fullmatch(r'[A-Za-z0-9]+', name):
+            fail('bad icon name ' + name)
+        folder = name + '.alticon'
+        source = os.path.join(repo_root, icon_cfg['alternate_dir'], folder)
+        for suffix in ('@2x', '@3x'):
+            if not os.path.isfile(os.path.join(source, name + suffix + '.png')):
+                fail('missing {}{}.png, run scripts/make_alternate_icons.py'.format(name, suffix))
+        shutil.copytree(source, os.path.join(src, 'Telegram', 'Telegram-iOS', folder), dirs_exist_ok=True)
+    return names
 
 
 def read_strings(path):
@@ -128,7 +143,8 @@ def main():
     if not os.path.isfile(build_path):
         fail('not a Telegram-iOS checkout: ' + args.src)
 
-    patch_build_file(build_path, branding['app_name'])
+    alternate_icons = copy_alternate_icons(args.src, repo_root, branding['icon'])
+    patch_build_file(build_path, branding['app_name'], alternate_icons)
     patch_icon(args.src, repo_root, branding['icon'])
     patch_permission_texts(args.src, branding['app_name'])
     print('apply_branding: done for "{}"'.format(branding['app_name']))

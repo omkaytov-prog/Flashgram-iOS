@@ -7,6 +7,95 @@
     "background_svg": "branding/icon/Background.svg",
     "gradient_top": "srgb:1.00000,0.66667,0.00000,1.00000",
     "gradient_bottom": "srgb:0.95294,0.40000,0.00000,1.00000",
-    "dark_color": "srgb:1.00000,0.58824,0.00000,1.00000"
+    "dark_color": "srgb:1.00000,0.58824,0.00000,1.00000",
+    "alternate_dir": "branding/icon/alternate",
+    "alternate": {
+      "FlashOrange": {
+        "background": [
+          "#FFAA00",
+          "#F36600"
+        ],
+        "plate": "#F7F7F7"
+      },
+      "FlashSunset": {
+        "background": [
+          "#FFB300",
+          "#FF5A36",
+          "#E0245E"
+        ]
+      },
+      "FlashBlue": {
+        "background": [
+          "#4FC3FF",
+          "#0A6CFF"
+        ]
+      },
+      "FlashViolet": {
+        "background": [
+          "#B98CFF",
+          "#6A2DF5"
+        ]
+      },
+      "FlashPink": {
+        "background": [
+          "#FF9AC6",
+          "#F0287C"
+        ]
+      },
+      "FlashGreen": {
+        "background": [
+          "#6BE58A",
+          "#0E9F4F"
+        ]
+      },
+      "FlashMint": {
+        "background": [
+          "#5FF0DC",
+          "#0A9AA8"
+        ]
+      },
+      "FlashRed": {
+        "background": [
+          "#FF6B5E",
+          "#C4121A"
+        ]
+      },
+      "FlashBlack": {
+        "background": [
+          "#2B2B30",
+          "#0B0B0D"
+        ]
+      },
+      "FlashNight": {
+        "background": [
+          "#1D1F2B",
+          "#08090F"
+        ],
+        "glyph": [
+          "#FFC233",
+          "#FF6A00"
+        ]
+      },
+      "FlashWhite": {
+        "background": [
+          "#FFFFFF",
+          "#ECEEF2"
+        ],
+        "glyph": [
+          "#FFAA00",
+          "#F36600"
+        ]
+      },
+      "FlashGold": {
+        "background": [
+          "#3A2A08",
+          "#120C02"
+        ],
+        "glyph": [
+          "#FFF1B0",
+          "#D9A11E"
+        ]
+      }
+    }
   }
 }

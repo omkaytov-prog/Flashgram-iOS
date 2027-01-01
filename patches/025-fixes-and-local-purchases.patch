@@ -1,0 +1,2230 @@
+diff --git a/submodules/AccountContext/Sources/AccountContext.swift b/submodules/AccountContext/Sources/AccountContext.swift
+index 52a47c49..5bcb537c 100644
+--- a/submodules/AccountContext/Sources/AccountContext.swift
++++ b/submodules/AccountContext/Sources/AccountContext.swift
+@@ -1561,6 +1561,9 @@ public enum FlashgramScreen {
+     case transfer(address: String?, openReal: (() -> Void)?)
+     case operation(uid: String)
+     case gift(uid: String)
++    /// The balances of this device.
++    case money
++    case craft
+ }
+ 
+ /// Flashgram: what the card of a gift of this device leaves to Flashgram's own dialogs.
+diff --git a/submodules/AccountContext/Sources/FlashgramRates.swift b/submodules/AccountContext/Sources/FlashgramRates.swift
+new file mode 100644
+index 00000000..03be98d7
+--- /dev/null
++++ b/submodules/AccountContext/Sources/FlashgramRates.swift
+@@ -0,0 +1,16 @@
++import Foundation
++import TelegramCore
++
++public extension FlashgramRates {
++    /// What Telegram's settings give now.
++    init(context: AccountContext) {
++        let configuration = StarsSubscriptionConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
++        self.init(usdPerThousandStars: Double(configuration.usdWithdrawRate) / 100.0, usdPerGram: configuration.tonUsdRate)
++    }
++}
++
++/// Whether anything is paid from a balance of this device.
++public func flashgramPaysLocally(context: AccountContext) -> Bool {
++    let accountPeerId = context.account.peerId
++    return flashgramPaysLocally(accountPeerId: accountPeerId, ton: false) || flashgramPaysLocally(accountPeerId: accountPeerId, ton: true)
++}
+diff --git a/submodules/ChatListUI/Sources/FlashgramGifts.swift b/submodules/ChatListUI/Sources/FlashgramGifts.swift
+index 752bf410..2c58897a 100644
+--- a/submodules/ChatListUI/Sources/FlashgramGifts.swift
++++ b/submodules/ChatListUI/Sources/FlashgramGifts.swift
+@@ -27,8 +27,8 @@ private func flashgramAttributeName(_ attribute: StarGift.UniqueGift.Attribute)
+ }
+ 
+ private func flashgramCatalogue(_ context: AccountContext) -> Signal<[StarGift.Gift], NoError> {
+-    return context.engine.payments.cachedStarGifts()
+-    |> take(1)
++    let payments = context.engine.payments
++    let gifts = payments.cachedStarGifts()
+     |> map { gifts -> [StarGift.Gift] in
+         return (gifts ?? []).compactMap { item -> StarGift.Gift? in
+             if case let .generic(gift) = item {
+@@ -37,9 +37,25 @@ private func flashgramCatalogue(_ context: AccountContext) -> Signal<[StarGift.G
+             return nil
+         }.sorted(by: { $0.price < $1.price })
+     }
++    // Telegram keeps the catalogue only once it was asked for it.
++    let loaded = Signal<[StarGift.Gift], NoError> { subscriber in
++        let update = payments.keepStarGiftsUpdated().startStandalone()
++        let disposable = (gifts
++        |> filter { !$0.isEmpty }
++        |> take(1)).start(next: { gifts in
++            subscriber.putNext(gifts)
++        }, completed: {
++            subscriber.putCompletion()
++        })
++        return ActionDisposable {
++            update.dispose()
++            disposable.dispose()
++        }
++    }
++    return flashgramTimed(loaded, [])
+ }
+ 
+-private let flashgramCatalogueProblem = "Каталог подарков ещё не загрузился. Открой раздел подарков в Telegram и попробуй снова."
++private let flashgramCatalogueProblem = "Каталог подарков не загрузился. Проверь интернет и попробуй ещё раз."
+ 
+ private func flashgramGiftPicker(context: AccountContext, title: String, gifts: [StarGift.Gift], completion: @escaping (StarGift.Gift) -> Void) -> ViewController {
+     return flashgramMenuController(context: context, title: title, rows: { host, rows in
+@@ -1317,7 +1333,7 @@ func flashgramCraft(context: AccountContext, host: FlashgramMenuHost) {
+ private let flashgramCraftChance = 20
+ 
+ /// Crafting from the gifts of the own profile: they are used up, and it can fail.
+-private func flashgramCraftController(context: AccountContext) -> ViewController {
++func flashgramCraftController(context: AccountContext) -> ViewController {
+     let accountPeerId = context.account.peerId
+     let chosen = Atomic<[String]>(value: [])
+ 
+@@ -1381,9 +1397,21 @@ private func flashgramCraftController(context: AccountContext) -> ViewController
+             rows.text("status", host.status)
+         }
+ 
++        rows.button("craftCatalogue", "Скрафтить из каталога: 2 подарка → NFT…", { [weak host] in
++            if let host {
++                flashgramCraft(context: context, host: host)
++            }
++        })
++        rows.text("craftCatalogueFooter", "Свои подарки для этого не нужны, крафт из каталога всегда удачный.")
++
+         rows.header("Мои подарки: \(selected.count) из 4")
+         if gifts.isEmpty {
+-            rows.text("empty", "Пока пусто. Сначала добавь себе подарки.")
++            rows.text("empty", "Пока пусто. Добавь себе подарки или купи их в маркете за локальный баланс.")
++            rows.button("addOwn", "Добавить себе…", { [weak host] in
++                host?.openOwnPeer { peer in
++                    host?.push(flashgramGiftFormController(context: context, owner: peer))
++                }
++            })
+         }
+         for gift in gifts {
+             let uid = gift.uid
+@@ -1733,14 +1761,9 @@ func flashgramGiftsMenuController(context: AccountContext) -> ViewController {
+                 }
+             }
+         })
+-        rows.button("craftOwn", "Крафт из своих подарков…", { [weak host] in
++        rows.button("craftOwn", "Крафт подарков…", { [weak host] in
+             host?.push(flashgramCraftController(context: context))
+         })
+-        rows.button("craft", "Крафт из каталога: 2 подарка → NFT…", { [weak host] in
+-            if let host {
+-                flashgramCraft(context: context, host: host)
+-            }
+-        })
+         if !host.status.isEmpty {
+             rows.text("status", host.status)
+         }
+diff --git a/submodules/ChatListUI/Sources/FlashgramMenu.swift b/submodules/ChatListUI/Sources/FlashgramMenu.swift
+index d46c6346..a047c129 100644
+--- a/submodules/ChatListUI/Sources/FlashgramMenu.swift
++++ b/submodules/ChatListUI/Sources/FlashgramMenu.swift
+@@ -111,6 +111,10 @@ private struct FlashgramMenuEntry: ItemListNodeEntry {
+ 
+     func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
+         let row = self.row
++        // The list keeps an unchanged row with its old closures, so a tap asks the screen for the row of now.
++        let current: () -> FlashgramMenuRow = { [weak host = arguments as? FlashgramMenuHost] in
++            return host?.rows[row.id] ?? row
++        }
+         switch row.kind {
+         case .header:
+             return ItemListSectionHeaderItem(presentationData: presentationData, text: row.title, sectionId: self.section)
+@@ -118,19 +122,19 @@ private struct FlashgramMenuEntry: ItemListNodeEntry {
+             return ItemListTextItem(presentationData: presentationData, text: .plain(row.title), sectionId: self.section)
+         case let .toggle(value):
+             return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: row.title, value: value, sectionId: self.section, style: .blocks, updated: { value in
+-                row.toggled(value)
++                current().toggled(value)
+             })
+         case let .link(label):
+             return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: row.title, label: label, sectionId: self.section, style: .blocks, action: {
+-                row.action()
++                current().action()
+             })
+         case .button, .destructive:
+             return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: row.title, kind: row.kind == .destructive ? .destructive : .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
+-                row.action()
++                current().action()
+             })
+         case let .check(value):
+             return ItemListCheckboxItem(presentationData: presentationData, systemStyle: .glass, title: row.title, style: .left, checked: value, zeroSeparatorInsets: false, sectionId: self.section, action: {
+-                row.action()
++                current().action()
+             })
+         case let .movable(isRevealed):
+             // The row of the folder list: it has both the handle to drag and the button to delete.
+@@ -138,7 +142,7 @@ private struct FlashgramMenuEntry: ItemListNodeEntry {
+             return ChatListFilterPresetListItem(context: host.context, presentationData: presentationData, systemStyle: .glass, preset: .allChats, title: ChatFolderTitle(text: row.title, entities: [], enableAnimations: false), label: "", tagColor: nil, editing: ChatListFilterPresetListItemEditing(editable: true, editing: true, revealed: isRevealed), canBeReordered: true, canBeDeleted: true, isAllChats: false, isDisabled: false, sectionId: self.section, action: {}, setItemWithRevealedOptions: { [weak host] value, _ in
+                 host?.setRevealed(row.id, value != nil)
+             }, remove: {
+-                row.action()
++                current().action()
+             })
+         }
+     }
+@@ -151,6 +155,8 @@ final class FlashgramMenuHost {
+     fileprivate let refreshPromise = ValuePromise<Int>(0, ignoreRepeated: false)
+     private let disposable = MetaDisposable()
+     private(set) var status: String = ""
++    // The rows of now by id.
++    fileprivate var rows: [String: FlashgramMenuRow] = [:]
+     // The order of the movable rows while one is dragged, and the one that shows its Delete button.
+     fileprivate(set) var order: [String]?
+     fileprivate(set) var revealedId: String?
+@@ -375,6 +381,7 @@ func flashgramMenuController(context: AccountContext, title: String, rows: @esca
+     |> map { presentationData, _, _ -> (ItemListControllerState, (ItemListNodeState, Any)) in
+         let menuRows = FlashgramMenuRows()
+         rows(host, menuRows)
++        host.rows = Dictionary(menuRows.rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+         let entries = menuRows.rows.enumerated().map { FlashgramMenuEntry(index: $0.offset, row: $0.element) }
+         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(title), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
+         let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, animateChanges: false)
+diff --git a/submodules/ChatListUI/Sources/FlashgramMoney.swift b/submodules/ChatListUI/Sources/FlashgramMoney.swift
+index a8f3ce21..d7206494 100644
+--- a/submodules/ChatListUI/Sources/FlashgramMoney.swift
++++ b/submodules/ChatListUI/Sources/FlashgramMoney.swift
+@@ -5,10 +5,12 @@ import SwiftSignalKit
+ import AccountContext
+ import TelegramCore
+ import LocalizedPeerData
++import PresentationDataUtils
+ import QrCodeUI
+ import WalletContext
+ 
+-// Flashgram: the balances shown instead of the real ones, with a history. Nothing can be paid with them.
++// Flashgram: the balances shown instead of the real ones, with a history. Gifts and Premium bought with them appear on
++// this device only.
+ 
+ private func flashgramAmountText(_ amount: Int64, ton: Bool) -> String {
+     return ton ? "\(flashgramGramText(amount)) GRAM" : "\(amount) ⭐"
+@@ -110,10 +112,14 @@ private func flashgramAddBalanceRows(context: AccountContext, host: FlashgramMen
+             return nil
+         })
+     })
+-    let operations = flashgramLoadOperations(accountPeerId: accountPeerId).filter { $0.kind == kind }
++    // Gifts are paid in stars when they were not paid in GRAM.
++    let isShown: (FlashgramOperation) -> Bool = { operation in
++        return operation.kind == kind || (!ton && operation.kind == .gifts && operation.amount != 0)
++    }
++    let operations = flashgramLoadOperations(accountPeerId: accountPeerId).filter(isShown)
+     if operations.count > 1 {
+         rows.button("\(id)Order", "Порядок операций…", { [weak host] in
+-            host?.push(flashgramOperationOrderController(context: context, contains: { $0.kind == kind }))
++            host?.push(flashgramOperationOrderController(context: context, contains: isShown))
+         })
+     }
+     for operation in operations {
+@@ -128,10 +134,60 @@ func flashgramMoneyController(context: AccountContext) -> ViewController {
+     return flashgramMenuController(context: context, title: "Деньги", rows: { host, rows in
+         flashgramAddBalanceRows(context: context, host: host, rows: rows, ton: false)
+         flashgramAddBalanceRows(context: context, host: host, rows: rows, ton: true)
+-        rows.text("footer", "Меняется только показ на этом устройстве. Настоящие звёзды, GRAM и адрес кошелька не меняются, оплатить локальным балансом ничего нельзя.")
++        rows.header("Потратить")
++        rows.button("buyPremium", "Купить Telegram Premium…", { [weak host] in
++            if let host {
++                flashgramOfferPremium(context: context, host: host)
++            }
++        })
++        rows.link("decorateCard", "Украсить карту GRAM", "", { [weak host] in
++            flashgramEnableLocalGifts()
++            host?.push(context.sharedContext.makeWalletScreen(context: context, opensCollectibles: true))
++        })
++        rows.text("footer", "Этими звёздами и GRAM можно купить подарки, NFT из маркета и Premium. Всё куплено только на этом устройстве: настоящие деньги не списываются, в Telegram ничего не отправляется. Карту украшают твои NFT: удержи NFT под картой или перетащи его на неё.")
+     })
+ }
+ 
++/// Premium for the own profile or as a gift, paid from the balances of this device.
++func flashgramOfferPremium(context: AccountContext, host: FlashgramMenuHost) {
++    guard flashgramPaysLocally(context: context) else {
++        host.message("Сначала задай баланс звёзд или GRAM в «Деньги».")
++        return
++    }
++    let chooseTerm: (EnginePeer.Id) -> Void = { [weak host] recipientPeerId in
++        host?.choose("На сколько", [(1, "1 месяц"), (3, "3 месяца"), (6, "6 месяцев"), (12, "1 год")].map { term in
++            return (title: term.1, isDestructive: false, action: {
++                flashgramPresentPremiumPurchase(context: context, recipientPeerId: recipientPeerId, months: Int32(term.0), stars: nil, text: nil, openReal: nil, present: { alert in
++                    host?.present(alert)
++                }, push: { screen in
++                    host?.push(screen)
++                }, started: {}, finished: { isBought in
++                    if !isBought {
++                        host?.message("Не получилось: баланс изменился. Попробуй ещё раз.")
++                    } else if recipientPeerId == context.account.peerId {
++                        host?.message("Готово. Значок Premium уже в твоём профиле на этом устройстве.")
++                    } else {
++                        host?.message("Готово. Карточка Premium появилась в чате только у тебя.")
++                    }
++                })
++            })
++        })
++    }
++    host.choose("Кому Premium", [
++        (title: "Мне", isDestructive: false, action: {
++            chooseTerm(context.account.peerId)
++        }),
++        (title: "Другому человеку…", isDestructive: false, action: { [weak host] in
++            host?.pickPeer("Кому Premium", filter: [.onlyPrivateChats]) { peer in
++                // The list of chats is closing.
++                Queue.mainQueue().after(0.5) {
++                    chooseTerm(peer.id)
++                }
++            }
++        })
++    ])
++}
++
+ // MARK: - Address
+ 
+ /// Asks for a wallet address: typed, or from a QR code.
+@@ -446,6 +502,10 @@ public func flashgramScreen(context: AccountContext, screen: FlashgramScreen) ->
+         return flashgramOperationController(context: context, uid: uid)
+     case let .gift(uid):
+         return flashgramGiftController(context: context, uid: uid)
++    case .money:
++        return flashgramMoneyController(context: context)
++    case .craft:
++        return flashgramCraftController(context: context)
+     }
+ }
+ 
+diff --git a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+index 2d3cd47b..f0ab15bb 100644
+--- a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
++++ b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+@@ -52,9 +52,17 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+         rows.link("gifts", "Подарки и NFT", "", { [weak host] in
+             host?.push(flashgramGiftsMenuController(context: context))
+         })
++        rows.link("craft", "Крафт подарков", "", { [weak host] in
++            host?.push(flashgramCraftController(context: context))
++        })
+         rows.link("money", "Деньги", "", { [weak host] in
+             host?.push(flashgramMoneyController(context: context))
+         })
++        rows.link("buyPremium", "Купить Telegram Premium", "", { [weak host] in
++            if let host {
++                flashgramOfferPremium(context: context, host: host)
++            }
++        })
+         rows.link("others", "Каналы и другие профили", "", { [weak host] in
+             host?.push(flashgramOtherProfilesController(context: context))
+         })
+@@ -76,7 +84,7 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+             context.tonContext?.load(force: true)
+             host?.refresh()
+         })
+-        rows.text("localFooter", "Всё локально: оформление, подарки и балансы видны только тебе, ничего не покупается и никому не отправляется.")
++        rows.text("localFooter", "Всё локально: оформление, подарки и балансы видны только тебе, настоящие деньги не списываются, никому ничего не отправляется.")
+ 
+         rows.header("Ещё")
+         rows.link("guide", "Руководство", "", { [weak host] in
+@@ -109,14 +117,15 @@ private func flashgramGuideController(context: AccountContext) -> ViewController
+         ("Карточка подарка", "Нажми на локальный подарок в профиле или в чате. В карточке работают «Улучшить» за локальные звёзды, «Передать», «Надеть», «Продать», скрытие, а в меню «…» — закрепление, изменение и удаление."),
+         ("Эффекты Premium", "Долгое нажатие на кнопку отправки открывает эффекты, в том числе Premium. Без подписки Premium-эффект видишь только ты, собеседник получит обычное сообщение."),
+         ("Серия подарков", "Задай количество до 500 и интервал. В «Истории операций» видно, сколько пришло и когда следующий, там же серию можно остановить."),
+-        ("Покупка в магазине Telegram", "Пока задан локальный баланс, подарок из магазина Telegram или с перепродажи покупается за него и появляется только у тебя. С настоящим балансом покупка настоящая. Все остальные оплаты в Telegram всегда настоящие."),
+-        ("Крафт", "Из 2–4 своих локальных подарков получается NFT или неудача: каждый подарок даёт 20 % шанса. Из каталога крафт всегда удачный."),
++        ("Покупки за звёзды и GRAM", "Пока задан локальный баланс, подарки, NFT из маркета и Telegram Premium покупаются за него и появляются только у тебя. Для NFT можно выбрать звёзды или GRAM: вторая цена считается по курсу. Если баланса нет, покупка настоящая. Остальные оплаты в Telegram всегда настоящие."),
++        ("Крафт", "«Крафт подарков» в меню Flashgram, в меню подарка в профиле и в его карточке. Из 2–4 своих локальных подарков получается NFT или неудача: каждый подарок даёт 20 % шанса. Из каталога крафт всегда удачный."),
+         ("Мои подарки", "Долгое нажатие на локальный подарок прямо в профиле открывает его действия. Нажми на подарок, чтобы закрепить, скрыть, переместить, изменить, улучшить до NFT, надеть как статус, передать, продать или удалить. «Выбрать несколько» переносит, передаёт и удаляет сразу много. «Порядок подарков» — перетаскивание за полоски справа."),
+         ("Подарки из Telegram", "Свои настоящие подарки можно скрыть у себя по одному или передать их копии. В Telegram они остаются на месте. Вернуть скрытый подарок можно там же, в разделе «Скрытые»."),
+         ("Копирование коллекции", "Копируются публичные подарки выбранного профиля. Уже скопированные пропускаются. Если загрузилось не всё, ничего не добавляется. Отменить можно в «Истории операций»."),
+         ("История операций", "Нажми на запись, чтобы увидеть подарки и списания, изменить участников, дату и подпись или отменить операцию. Если подарок потом передан или продан, сначала отмени более позднюю запись."),
+-        ("Деньги", "Задай баланс звёзд или GRAM либо добавь операцию со знаком: +100 или -25. Нажатие на операцию открывает все её поля. История хранится на этом устройстве."),
+-        ("Кошелёк GRAM", "«Деньги» → «Адрес кошелька» меняет адрес на карточке и в QR-коде только у тебя, покупка на таком QR-коде отключена. Не давай этот адрес для настоящих переводов: деньги придут его владельцу. Пока задан локальный баланс, «Отправить» в кошельке открывает локальный перевод, а настоящий доступен внизу этого экрана. Локальные NFT видны под карточкой, их можно наклеить на неё."),
++        ("Деньги", "Задай баланс звёзд или GRAM либо добавь операцию со знаком: +100 или -25. Нажатие на операцию открывает все её поля. История хранится на этом устройстве и видна в «Моих звёздах» и в кошельке."),
++        ("Иконка приложения", "Настройки → «Оформление» → «Иконка приложения». Все варианты открыты без подписки."),
++        ("Кошелёк GRAM", "«Деньги» → «Адрес кошелька» меняет адрес на карточке и в QR-коде только у тебя, покупка на таком QR-коде отключена. Не давай этот адрес для настоящих переводов: деньги придут его владельцу. Пока задан локальный баланс, «Отправить» в кошельке открывает локальный перевод, а настоящий доступен внизу этого экрана. Чтобы украсить карту: «Деньги» → «Украсить карту GRAM», затем удержи NFT под картой и выбери «На карту» или цвет, либо перетащи его."),
+         ("Каналы и посты", "Подписчиков, бусты, уровень, галочку, юзернеймы и публикации канала меняй в «Каналы и другие профили». Там же канал можно показать в своём профиле. Просмотры, пересылки и реакции поста — ещё и долгим нажатием на пост → «Локальная статистика»."),
+         ("Функции Premium", "Предпросмотр бизнес-сообщений, быстрых ответов, чат-бота и приватности. Это черновики: Telegram их не получает, сам ничего не отправляет и не меняет. Цветные теги папок работают у тебя и без подписки."),
+         ("Что видят другие", "Ничего из этого. Всё оформление существует только на этом устройстве и никуда не отправляется.")
+diff --git a/submodules/PremiumUI/Sources/AppIconsDemoComponent.swift b/submodules/PremiumUI/Sources/AppIconsDemoComponent.swift
+index ba86b822..33613b4d 100644
+--- a/submodules/PremiumUI/Sources/AppIconsDemoComponent.swift
++++ b/submodules/PremiumUI/Sources/AppIconsDemoComponent.swift
+@@ -63,7 +63,7 @@ final class AppIconsDemoComponent: Component {
+             self.containerView.frame = CGRect(origin: CGPoint(x: -availableSize.width / 2.0, y: 0.0), size: CGSize(width: availableSize.width * 2.0, height: availableSize.height))
+             
+             if self.imageViews.isEmpty {
+-                for icon in component.appIcons {
++                for icon in component.appIcons.prefix(3) {
+                     let image: UIImage?
+                     switch icon.imageName {
+                         case "Premium":
+@@ -73,7 +73,7 @@ final class AppIconsDemoComponent: Component {
+                         case "PremiumTurbo":
+                             image = UIImage(bundleImageName: "Premium/Icons/Turbo")
+                         default:
+-                            image = nil
++                            image = UIImage(named: icon.imageName, in: getAppBundle(), compatibleWith: nil)
+                     }
+                     if let image = image {
+                         let imageView = UIImageView(frame: CGRect(origin: .zero, size: CGSize(width: 90.0, height: 90.0)))
+diff --git a/submodules/PremiumUI/Sources/PremiumDemoScreen.swift b/submodules/PremiumUI/Sources/PremiumDemoScreen.swift
+index 115607b3..f35ea9da 100644
+--- a/submodules/PremiumUI/Sources/PremiumDemoScreen.swift
++++ b/submodules/PremiumUI/Sources/PremiumDemoScreen.swift
+@@ -580,7 +580,7 @@ private final class DemoSheetContent: CombinedComponent {
+         
+         init(context: AccountContext) {
+             self.context = context
+-            self.appIcons = context.sharedContext.applicationBindings.getAvailableAlternateIcons().filter { $0.isPremium }
++            self.appIcons = context.sharedContext.applicationBindings.getAvailableAlternateIcons()
+             
+             super.init()
+             
+diff --git a/submodules/PremiumUI/Sources/PremiumIntroScreen.swift b/submodules/PremiumUI/Sources/PremiumIntroScreen.swift
+index 36a4ee1e..25a212f6 100644
+--- a/submodules/PremiumUI/Sources/PremiumIntroScreen.swift
++++ b/submodules/PremiumUI/Sources/PremiumIntroScreen.swift
+@@ -3264,7 +3264,7 @@ private final class PremiumIntroScreenComponent: CombinedComponent {
+             }
+         }
+ 
+-        func buy() {
++        func buy(real: Bool = false) {
+             guard !self.inProgress && !self.purchaseInFlight else {
+                 return
+             }
+@@ -3307,6 +3307,41 @@ private final class PremiumIntroScreenComponent: CombinedComponent {
+                 return
+             }
+             
++            // Flashgram: Premium paid from the balances of this device.
++            if !real, case let .accountContext(context) = self.screenContext, flashgramPaysLocally(context: context) {
++                let product = self.products?.first(where: { $0.id == self.selectedProductId })
++                var openReal: (() -> Void)?
++                if product != nil {
++                    openReal = { [weak self] in
++                        self?.buy(real: true)
++                    }
++                }
++                flashgramPresentPremiumPurchase(context: context, recipientPeerId: context.account.peerId, months: product?.months ?? 12, stars: nil, text: nil, openReal: openReal, present: self.present, push: { [weak self] screen in
++                    self?.navigationController?()?.pushViewController(screen)
++                }, started: { [weak self] in
++                    guard let self else {
++                        return
++                    }
++                    self.inProgress = true
++                    self.updateInProgress(true)
++                    self.updated(transition: .immediate)
++                }, finished: { [weak self] isBought in
++                    guard let self else {
++                        return
++                    }
++                    self.resetPurchaseProgress()
++                    if isBought {
++                        self.isPremium = true
++                        self.justBought = true
++                    }
++                    self.updated(transition: .easeInOut(duration: 0.25))
++                    if isBought {
++                        self.completion()
++                    }
++                })
++                return
++            }
++            
+             guard let inAppPurchaseManager = self.screenContext.inAppPurchaseManager,
+                   let premiumProduct = self.products?.first(where: { $0.id == self.selectedProductId }) else {
+                 return
+diff --git a/submodules/PresentationDataUtils/Sources/FlashgramPurchase.swift b/submodules/PresentationDataUtils/Sources/FlashgramPurchase.swift
+new file mode 100644
+index 00000000..42cab9b7
+--- /dev/null
++++ b/submodules/PresentationDataUtils/Sources/FlashgramPurchase.swift
+@@ -0,0 +1,91 @@
++import Foundation
++import Display
++import SwiftSignalKit
++import TelegramCore
++import AccountContext
++import TelegramPresentationData
++
++// Flashgram: the dialogs of what is bought with the balances of this device.
++
++private func flashgramAmountText(_ amount: Int64, ton: Bool) -> String {
++    guard ton else {
++        return "\(amount) ⭐️"
++    }
++    let whole = amount / 1_000_000_000
++    var fraction = String(format: "%09lld", amount % 1_000_000_000)
++    while fraction.hasSuffix("0") {
++        fraction.removeLast()
++    }
++    return fraction.isEmpty ? "\(whole) GRAM" : "\(whole),\(fraction) GRAM"
++}
++
++/// Says how much is missing and offers the screen where the balance of this device is set.
++public func flashgramPresentInsufficientBalance(context: AccountContext, required: Int64, ton: Bool, present: (ViewController) -> Void, push: @escaping (ViewController) -> Void) {
++    let balance = flashgramLocalBalance(accountPeerId: context.account.peerId, ton: ton) ?? 0
++    present(textAlertController(
++        context: context,
++        title: ton ? "Не хватает GRAM" : "Не хватает звёзд",
++        text: "Нужно \(flashgramAmountText(required, ton: ton)), на балансе этого устройства \(flashgramAmountText(balance, ton: ton)).",
++        actions: [
++            TextAlertAction(type: .genericAction, title: context.sharedContext.currentPresentationData.with { $0 }.strings.Common_Cancel, action: {}),
++            TextAlertAction(type: .defaultAction, title: "Пополнить", action: {
++                push(context.sharedContext.makeFlashgramScreen(context: context, screen: .money))
++            })
++        ]
++    ))
++}
++
++/// What Telegram asks for Premium in stars; it has no such price for a single month.
++public func flashgramPremiumStars(months: Int32) -> Int64 {
++    switch months {
++    case 3:
++        return 1000
++    case 6:
++        return 1500
++    case 12...:
++        return Int64(months) * 2500 / 12
++    default:
++        return Int64(max(months, 1)) * 400
++    }
++}
++
++/// Offers Premium for the balances of this device. `openReal` is Telegram's own purchase, `started` comes before the
++/// purchase and `finished` after it, with whether it went through.
++public func flashgramPresentPremiumPurchase(context: AccountContext, recipientPeerId: EnginePeer.Id, months: Int32, stars: Int64?, text: String?, openReal: (() -> Void)?, present: @escaping (ViewController) -> Void, push: @escaping (ViewController) -> Void, started: @escaping () -> Void, finished: @escaping (Bool) -> Void) {
++    let accountPeerId = context.account.peerId
++    let rates = FlashgramRates(context: context)
++    let starsPrice = stars ?? flashgramPremiumStars(months: months)
++    let buy: (Bool) -> Void = { ton in
++        let price = ton ? rates.grams(stars: starsPrice) : starsPrice
++        guard let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton), balance >= price else {
++            flashgramPresentInsufficientBalance(context: context, required: price, ton: ton, present: present, push: push)
++            return
++        }
++        started()
++        let _ = (flashgramBuyPremium(account: context.account, months: months, price: price, ton: ton, usdCents: Int64(Double(starsPrice) * rates.usdPerThousandStars / 10.0), recipientPeerId: recipientPeerId, text: text)
++        |> deliverOnMainQueue).startStandalone(error: { _ in
++            finished(false)
++        }, completed: {
++            context.starsContext?.load(force: true)
++            context.tonContext?.load(force: true)
++            finished(true)
++        })
++    }
++    var actions: [TextAlertAction] = []
++    for ton in [false, true] where flashgramPaysLocally(accountPeerId: accountPeerId, ton: ton) {
++        actions.append(TextAlertAction(type: .defaultAction, title: "За \(flashgramAmountText(ton ? rates.grams(stars: starsPrice) : starsPrice, ton: ton))", action: {
++            buy(ton)
++        }))
++    }
++    if let openReal {
++        actions.append(TextAlertAction(type: .genericAction, title: "Обычная покупка в Telegram", action: openReal))
++    }
++    actions.append(TextAlertAction(type: .genericAction, title: context.sharedContext.currentPresentationData.with { $0 }.strings.Common_Cancel, action: {}))
++    present(textAlertController(
++        context: context,
++        title: "Telegram Premium, \(months) мес.",
++        text: "Спишется с баланса этого устройства. Premium появится только у тебя на экране, настоящая оплата не пройдёт.",
++        actions: actions,
++        actionLayout: .vertical
++    ))
++}
+diff --git a/submodules/SettingsUI/Sources/Data and Storage/WebBrowserItem.swift b/submodules/SettingsUI/Sources/Data and Storage/WebBrowserItem.swift
+index a07fd8d4..60ad9a41 100644
+--- a/submodules/SettingsUI/Sources/Data and Storage/WebBrowserItem.swift	
++++ b/submodules/SettingsUI/Sources/Data and Storage/WebBrowserItem.swift	
+@@ -156,7 +156,7 @@ private final class WebBrowserItemNode: ListViewItemNode {
+                     } else {
+                         let icons = item.context.sharedContext.applicationBindings.getAvailableAlternateIcons()
+                         let current = item.context.sharedContext.applicationBindings.getAlternateIconName()
+-                        let currentIcon = icons.first(where: { $0.name == current })?.imageName ?? "BlueIcon"
++                        let currentIcon = icons.first(where: { $0.name == current })?.imageName ?? "FlashOrange"
+                         if let image = UIImage(named: currentIcon, in: getAppBundle(), compatibleWith: nil) {
+                             updatedIconSignal = openInAppIcon(engine: item.context.engine, appIcon: .image(image: image))
+                         }
+diff --git a/submodules/SettingsUI/Sources/Themes/ThemeSettingsAppIconItem.swift b/submodules/SettingsUI/Sources/Themes/ThemeSettingsAppIconItem.swift
+index c7d79fbf..cb04f597 100644
+--- a/submodules/SettingsUI/Sources/Themes/ThemeSettingsAppIconItem.swift
++++ b/submodules/SettingsUI/Sources/Themes/ThemeSettingsAppIconItem.swift
+@@ -413,6 +413,38 @@ class ThemeSettingsAppIconItemNode: ListViewItemNode, ItemListItemNode {
+                                     name = item.strings.Appearance_AppIconBlack
+                                 case "PremiumTurbo":
+                                     name = item.strings.Appearance_AppIconTurbo
++                                case "FlashOrange":
++                                    name = item.strings.Appearance_AppIconDefault
++                                    bordered = false
++                                case "FlashSunset":
++                                    name = "Закат"
++                                    bordered = false
++                                case "FlashBlue":
++                                    name = "Синяя"
++                                    bordered = false
++                                case "FlashViolet":
++                                    name = "Фиолетовая"
++                                    bordered = false
++                                case "FlashPink":
++                                    name = "Розовая"
++                                    bordered = false
++                                case "FlashGreen":
++                                    name = "Зелёная"
++                                    bordered = false
++                                case "FlashMint":
++                                    name = "Мятная"
++                                    bordered = false
++                                case "FlashRed":
++                                    name = "Красная"
++                                    bordered = false
++                                case "FlashBlack":
++                                    name = "Чёрная"
++                                case "FlashNight":
++                                    name = "Ночь"
++                                case "FlashWhite":
++                                    name = "Белая"
++                                case "FlashGold":
++                                    name = "Золото"
+                                 default:
+                                     name = icon.name
+                             }
+diff --git a/submodules/SettingsUI/Sources/Themes/ThemeSettingsController.swift b/submodules/SettingsUI/Sources/Themes/ThemeSettingsController.swift
+index 2879e01f..223f5b7c 100644
+--- a/submodules/SettingsUI/Sources/Themes/ThemeSettingsController.swift
++++ b/submodules/SettingsUI/Sources/Themes/ThemeSettingsController.swift
+@@ -678,7 +678,19 @@ public func themeSettingsController(context: AccountContext, focusOnItemTag: The
+                 pushControllerImpl?(controller)
+             } else {
+                 currentAppIconName.set(icon.name)
+-                context.sharedContext.applicationBindings.requestSetAlternateIconName(icon.isDefault ? nil : icon.name, { _ in
++                context.sharedContext.applicationBindings.requestSetAlternateIconName(icon.isDefault ? nil : icon.name, { success in
++                    guard !success else {
++                        return
++                    }
++                    Queue.mainQueue().async {
++                        // Back to the icon that is really on the screen.
++                        let bindings = context.sharedContext.applicationBindings
++                        let icons = bindings.getAvailableAlternateIcons()
++                        let current = bindings.getAlternateIconName().flatMap { name in icons.first(where: { $0.name == name }) } ?? icons.first(where: { $0.isDefault })
++                        currentAppIconName.set(current?.name)
++                        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++                        presentControllerImpl?(textAlertController(context: context, title: nil, text: "iOS не сменила иконку. Вернись на экран «Домой», открой приложение и попробуй ещё раз.", actions: [TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})]), nil)
++                    }
+                 })
+             }
+         })
+diff --git a/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift b/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift
+index c9fa1be6..dfa77e66 100644
+--- a/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift
++++ b/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift
+@@ -282,6 +282,13 @@ public func flashgramUpdateLocalProfile(_ peerId: PeerId, _ f: (FlashgramLocalPr
+ 
+ /// What the profile page reads besides the peer itself: hours, address, rating and the number of subscribers.
+ public func flashgramDisplayedCachedData(_ cachedData: CachedPeerData?, peerId: PeerId) -> CachedPeerData? {
++    var cachedData = cachedData
++    if let userData = cachedData as? CachedUserData {
++        let walletCard = flashgramDisplayedWalletCard(userData.walletCard, peerId: peerId)
++        if walletCard != userData.walletCard {
++            cachedData = userData.withUpdatedWalletCard(walletCard)
++        }
++    }
+     guard let profile = flashgramLocalProfile(peerId) else {
+         return cachedData
+     }
+@@ -1004,8 +1011,10 @@ public struct FlashgramOperation: Codable, Equatable {
+     public var comment: String?
+     /// The real gifts the operation hid.
+     public var hiddenGiftKeys: [String]?
++    /// Whose Premium badge the operation turned on.
++    public var premiumPeerId: Int64?
+ 
+-    public init(uid: String = UUID().uuidString, accountPeerId: PeerId, kind: Kind, amount: Int64, title: String, date: Int32, giftUids: [String] = [], messageIds: [EngineMessage.Id] = [], removedGifts: [FlashgramProfileGift] = [], peerId: PeerId? = nil, address: String? = nil, comment: String? = nil, hiddenGiftKeys: [String]? = nil) {
++    public init(uid: String = UUID().uuidString, accountPeerId: PeerId, kind: Kind, amount: Int64, title: String, date: Int32, giftUids: [String] = [], messageIds: [EngineMessage.Id] = [], removedGifts: [FlashgramProfileGift] = [], peerId: PeerId? = nil, address: String? = nil, comment: String? = nil, hiddenGiftKeys: [String]? = nil, premiumPeerId: PeerId? = nil) {
+         self.uid = uid
+         self.accountId = accountPeerId.toInt64()
+         self.kind = kind
+@@ -1019,6 +1028,7 @@ public struct FlashgramOperation: Codable, Equatable {
+         self.address = address
+         self.comment = comment
+         self.hiddenGiftKeys = hiddenGiftKeys
++        self.premiumPeerId = premiumPeerId?.toInt64()
+     }
+ }
+ 
+@@ -1125,6 +1135,43 @@ public func flashgramDisplayedGramBalance(accountPeerId: PeerId) -> Int64? {
+     return flashgramLocalBalance(accountPeerId: accountPeerId, ton: true)
+ }
+ 
++/// The operations that changed a balance shown instead of the real one, the newest first.
++public func flashgramBalanceOperations(accountPeerId: PeerId, ton: Bool) -> [FlashgramOperation] {
++    guard flashgramLocalGiftsEnabled(), flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) != nil else {
++        return []
++    }
++    return flashgramLoadOperations(accountPeerId: accountPeerId).filter { operation in
++        return operation.amount != 0 && (operation.kind == .gram) == ton
++    }.sorted(by: { $0.date > $1.date })
++}
++
++/// How much GRAM has come to the balance of this device in all, nil when the real one is shown.
++public func flashgramGramProceeds(accountPeerId: PeerId) -> Int64? {
++    guard let balance = flashgramDisplayedGramBalance(accountPeerId: accountPeerId) else {
++        return nil
++    }
++    let incoming = flashgramBalanceOperations(accountPeerId: accountPeerId, ton: true).reduce(Int64(0)) { result, operation in
++        return operation.amount > 0 ? result.addingReportingOverflow(operation.amount).partialValue : result
++    }
++    return max(balance, incoming)
++}
++
++/// A list of the server, the newest first, with the entries of this device in their places. Entries of this device that
++/// are already in the list are replaced.
++func flashgramMergedHistory<T>(_ items: [T], with localItems: [T], isLocal: (T) -> Bool, date: (T) -> Int32) -> [T] {
++    var result: [T] = []
++    var index = 0
++    for item in items where !isLocal(item) {
++        while index < localItems.count, date(localItems[index]) >= date(item) {
++            result.append(localItems[index])
++            index += 1
++        }
++        result.append(item)
++    }
++    result.append(contentsOf: localItems[index...])
++    return result
++}
++
+ /// Changes who gave the gifts of an operation, to whom, when and with what words. Their cards move with them.
+ public func flashgramChangeGifts(account: Account, operation: FlashgramOperation, senderPeerId: PeerId?, recipientPeerId: PeerId, date: Int32, text: String?) -> Signal<Void, NoError> {
+     let postbox = account.postbox
+@@ -1197,6 +1244,13 @@ public func flashgramUndoOperation(account: Account, operation: FlashgramOperati
+     if let hiddenGiftKeys = operation.hiddenGiftKeys, !hiddenGiftKeys.isEmpty {
+         flashgramUnhideGifts(accountPeerId: PeerId(operation.accountId), keys: hiddenGiftKeys)
+     }
++    if let premiumPeerId = operation.premiumPeerId {
++        flashgramUpdateLocalProfile(PeerId(premiumPeerId), { profile in
++            var profile = profile
++            profile.premiumBadge = false
++            return profile
++        })
++    }
+     flashgramRemoveOperation(uid: operation.uid)
+     if operation.messageIds.isEmpty {
+         return .single(Void())
+@@ -1212,8 +1266,17 @@ private struct FlashgramWalletCard: Codable {
+     var address: String?
+     /// The local collectibles on the card, as the wallet module encodes them.
+     var stickers: Data?
++    /// The same ones as the card in the profile shows them, and the one that colours it.
++    var profileStickers: [WalletCard.Sticker]?
++    var backgroundNft: WalletNftItem?
+ }
+ 
++/// The address of a local collectible in the wallet starts with this, its uid follows.
++public let flashgramWalletPrefix: String = "flashgram:"
++
++/// How many collectibles fit on the card.
++private let flashgramWalletCardLimit: Int = 10
++
+ private let flashgramWalletCards = FlashgramStore<[String: FlashgramWalletCard]>(name: "wallet", empty: [:])
+ 
+ /// The address set instead of the real one, whether it is shown now or not.
+@@ -1238,14 +1301,54 @@ public func flashgramWalletStickers(accountPeerId: PeerId) -> Data? {
+     return flashgramWalletCards.get()["\(accountPeerId.toInt64())"]?.stickers
+ }
+ 
+-public func flashgramSetWalletStickers(accountPeerId: PeerId, stickers: Data?) {
++public func flashgramSetWalletStickers(accountPeerId: PeerId, stickers: Data?, profileStickers: [WalletCard.Sticker], backgroundNft: WalletNftItem?) {
+     flashgramWalletCards.update { cards in
+         var cards = cards
+-        cards["\(accountPeerId.toInt64())", default: FlashgramWalletCard()].stickers = stickers
++        var card = cards["\(accountPeerId.toInt64())"] ?? FlashgramWalletCard()
++        card.stickers = stickers
++        card.profileStickers = profileStickers.isEmpty ? nil : profileStickers
++        card.backgroundNft = backgroundNft
++        cards["\(accountPeerId.toInt64())"] = card
+         return cards
+     }
+ }
+ 
++/// The card in the own profile: with the balance, the address and the collectibles of this device. It can be given a
++/// card that it has already returned.
++public func flashgramDisplayedWalletCard(_ card: WalletCard?, peerId: PeerId) -> WalletCard? {
++    let accountId = peerId.toInt64()
++    guard flashgramLocalGiftsEnabled(), flashgramCurrentAccount.with({ $0 }) == accountId else {
++        return card
++    }
++    let stored = flashgramWalletCards.get()["\(accountId)"]
++    let balance = flashgramLocalBalance(accountPeerId: peerId, ton: true)
++    let isOwned: (WalletNftItem) -> Bool = { nft in
++        // A gift that was sold, given away or hidden is off the card.
++        guard let gift = flashgramProfileGift(uid: String(nft.address.dropFirst(flashgramWalletPrefix.count))) else {
++            return false
++        }
++        return gift.accountId == accountId && gift.ownerId == accountId && !gift.isHidden
++    }
++    let stickers = (stored?.profileStickers ?? []).filter { isOwned($0.nft) }
++    guard card != nil || balance != nil else {
++        return nil
++    }
++    if balance == nil && stored?.address == nil && stickers.isEmpty {
++        return card
++    }
++    let realStickers = (card?.stickers ?? []).filter { !$0.nft.address.hasPrefix(flashgramWalletPrefix) }
++    var backgroundNft = card?.backgroundNft
++    if let localNft = stored?.backgroundNft, isOwned(localNft) {
++        backgroundNft = localNft
++    }
++    return WalletCard(
++        address: stored?.address ?? card?.address ?? "",
++        balance: balance ?? card?.balance ?? 0,
++        stickers: Array((realStickers + stickers).suffix(flashgramWalletCardLimit)),
++        backgroundNft: backgroundNft
++    )
++}
++
+ // MARK: - Drafts
+ 
+ // What the previews of the Premium features keep: names of the fields and their texts. Telegram does not get them.
+diff --git a/submodules/TelegramCore/Sources/Flashgram/FlashgramPurchases.swift b/submodules/TelegramCore/Sources/Flashgram/FlashgramPurchases.swift
+index f83f94fb..02ac9e8b 100644
+--- a/submodules/TelegramCore/Sources/Flashgram/FlashgramPurchases.swift
++++ b/submodules/TelegramCore/Sources/Flashgram/FlashgramPurchases.swift
+@@ -2,73 +2,214 @@ import Foundation
+ import Postbox
+ import SwiftSignalKit
+ 
+-/// Flashgram: while a balance of this device is shown instead of the real one, a gift from Telegram's own store or from
+-/// a resale is bought for that balance. The gift appears on this device only, and no payment leaves it. Nil when the
+-/// real balance is shown or the payment is for something else: then Telegram goes on as usual.
+-func flashgramLocalPurchase(account: Account, source: BotPaymentInvoiceSource) -> Signal<SendBotPaymentResult, SendBotPaymentFormError>? {
+-    guard flashgramLocalGiftsEnabled() else {
+-        return nil
++// Flashgram: what is bought with a balance shown on this device instead of the real one. The purchase appears on this
++// device only, and no payment leaves it.
++
++public enum FlashgramPurchaseError: Error {
++    /// The balance of this device is not set or is less than the price.
++    case insufficientBalance
++}
++
++/// Whether payments in stars or GRAM are taken from a balance of this device.
++public func flashgramPaysLocally(accountPeerId: PeerId, ton: Bool) -> Bool {
++    return flashgramLocalGiftsEnabled() && flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) != nil
++}
++
++// MARK: - Prices
++
++/// How many dollars a thousand stars and one GRAM are worth, as Telegram's settings give them.
++public struct FlashgramRates {
++    public let usdPerThousandStars: Double
++    public let usdPerGram: Double
++
++    public init(usdPerThousandStars: Double, usdPerGram: Double) {
++        self.usdPerThousandStars = usdPerThousandStars > 0.0 ? usdPerThousandStars : 13.0
++        self.usdPerGram = usdPerGram > 0.0 ? usdPerGram : 1.0
++    }
++
++    /// The price in nanotons, in whole hundredths of a GRAM.
++    public func grams(stars: Int64) -> Int64 {
++        let hundredths = (Double(stars) / 1000.0 * self.usdPerThousandStars / self.usdPerGram * 100.0).rounded(.up)
++        return Int64(min(max(hundredths, 1.0), 10_000_000_000.0)) * 10_000_000
++    }
++
++    public func stars(grams: Int64) -> Int64 {
++        let stars = (Double(grams) / 1_000_000_000.0 * self.usdPerGram / self.usdPerThousandStars * 1000.0).rounded(.up)
++        return Int64(min(max(stars, 1.0), 1_000_000_000_000.0))
++    }
++}
++
++/// A listed collectible as it is sold for the balances of this device: it has a price in each of them, and a lot of the
++/// blockchain market needs no real wallet. Without such a balance the listing stays as it is.
++public func flashgramLocalListing(_ gift: StarGift.UniqueGift, accountPeerId: PeerId, rates: FlashgramRates) -> StarGift.UniqueGift {
++    let paysStars = flashgramPaysLocally(accountPeerId: accountPeerId, ton: false)
++    let paysGrams = flashgramPaysLocally(accountPeerId: accountPeerId, ton: true)
++    let listedStars = gift.resellAmounts?.first(where: { $0.currency == .stars && $0.amount.value > 0 })
++    let listedGrams = gift.resellAmounts?.first(where: { $0.currency == .ton && $0.amount.value > 0 })
++    guard listedStars != nil || listedGrams != nil, paysGrams || (paysStars && !gift.flags.contains(.isOnchainSale)) else {
++        return gift
++    }
++    var stars = listedStars
++    if stars == nil, paysStars, let listedGrams {
++        stars = CurrencyAmount(amount: StarsAmount(value: rates.stars(grams: listedGrams.amount.value), nanos: 0), currency: .stars)
++    }
++    var grams = listedGrams
++    if grams == nil, paysGrams, let listedStars {
++        grams = CurrencyAmount(amount: StarsAmount(value: rates.grams(stars: listedStars.amount.value), nanos: 0), currency: .ton)
++    }
++    // A lot of the blockchain market has no real price in stars.
++    let isOnchain = gift.flags.contains(.isOnchainSale)
++    return gift
++        .withResellAmounts([stars, grams].compactMap { $0 })
++        .withResellForTonOnly(isOnchain ? !paysStars : gift.resellForTonOnly && !paysStars)
++        .withFlags(gift.flags.subtracting([.isOnchainSale, .isFixedSale]))
++}
++
++// MARK: - Purchases
++
++private func flashgramTakeFromBalance(accountPeerId: PeerId, price: Int64, ton: Bool) -> Bool {
++    guard flashgramPaysLocally(accountPeerId: accountPeerId, ton: ton), let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton), price >= 0, balance >= price else {
++        return false
++    }
++    flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: ton, value: balance - price)
++    return true
++}
++
++private func flashgramRecipientName(_ transaction: Transaction, _ peerId: PeerId, accountPeerId: PeerId) -> String {
++    return peerId == accountPeerId ? "мне" : (transaction.getPeer(peerId)?.debugDisplayTitle ?? "")
++}
++
++public func flashgramBuyGift(account: Account, gift: StarGift, price: Int64, ton: Bool, recipientPeerId: PeerId, text: String?) -> Signal<Void, FlashgramPurchaseError> {
++    let accountPeerId = account.peerId
++    let postbox = account.postbox
++    return deferred { () -> Signal<Void, FlashgramPurchaseError> in
++        guard flashgramTakeFromBalance(accountPeerId: accountPeerId, price: price, ton: ton) else {
++            return .fail(.insufficientBalance)
++        }
++        let bought: StarGift
++        switch gift {
++        case .generic:
++            bought = gift
++        case let .unique(unique):
++            bought = .unique(flashgramLocalCopy(of: unique, ownerPeerId: recipientPeerId))
++        }
++        return postbox.transaction { transaction -> String in
++            return flashgramRecipientName(transaction, recipientPeerId, accountPeerId: accountPeerId)
++        }
++        |> mapToSignal { name -> Signal<Void, NoError> in
++            let date = Int32(Date().timeIntervalSince1970)
++            let operation = FlashgramOperation(accountPeerId: accountPeerId, kind: ton ? .gram : .gifts, amount: -price, title: "Покупка: \(flashgramGiftTitle(bought)) → \(name)", date: date, peerId: recipientPeerId == accountPeerId ? nil : recipientPeerId)
++            flashgramAddOperation(operation)
++            let delivery = FlashgramGiftDelivery(operationId: operation.uid, accountPeerId: accountPeerId, gift: bought, senderPeerId: accountPeerId, recipientPeerId: recipientPeerId, text: text.flatMap { $0.isEmpty ? nil : $0 }, date: date, title: operation.title)
++            return flashgramDeliverGifts(postbox: postbox, accountPeerId: accountPeerId, deliveries: [delivery])
++        }
++        |> castError(FlashgramPurchaseError.self)
+     }
++}
++
++/// The same for a caller that only knows the listing's name and has agreed on the price.
++func flashgramBuyListedGift(account: Account, slug: String, price: CurrencyAmount, recipientPeerId: PeerId, text: String?) -> Signal<Never, BuyStarGiftError> {
++    return _internal_getUniqueStarGift(account: account, slug: slug)
++    |> take(1)
++    |> mapError { _ -> BuyStarGiftError in
++        return .generic
++    }
++    |> mapToSignal { gift -> Signal<Never, BuyStarGiftError> in
++        return flashgramBuyGift(account: account, gift: .unique(gift), price: price.amount.value, ton: price.currency == .ton, recipientPeerId: recipientPeerId, text: text)
++        |> mapError { _ -> BuyStarGiftError in
++            return .generic
++        }
++        |> ignoreValues
++    }
++}
++
++/// Turns on the Premium badge of a profile on this device; for another person the card of the gift appears in the chat.
++/// `usdCents` is what the card says a price in GRAM is worth.
++public func flashgramBuyPremium(account: Account, months: Int32, price: Int64, ton: Bool, usdCents: Int64, recipientPeerId: PeerId, text: String?) -> Signal<Void, FlashgramPurchaseError> {
++    let accountPeerId = account.peerId
++    let postbox = account.postbox
++    return deferred { () -> Signal<Void, FlashgramPurchaseError> in
++        guard flashgramTakeFromBalance(accountPeerId: accountPeerId, price: price, ton: ton) else {
++            return .fail(.insufficientBalance)
++        }
++        let date = Int32(Date().timeIntervalSince1970)
++        return postbox.transaction { transaction -> (name: String, messageId: MessageId?) in
++            let name = flashgramRecipientName(transaction, recipientPeerId, accountPeerId: accountPeerId)
++            guard recipientPeerId != accountPeerId, recipientPeerId.namespace == Namespaces.Peer.CloudUser, transaction.getPeer(recipientPeerId) != nil else {
++                return (name: name, messageId: nil)
++            }
++            let action: TelegramMediaActionType = .giftPremium(currency: ton ? "USD" : "XTR", amount: ton ? usdCents : price, days: flashgramPremiumDays(months: months), cryptoCurrency: ton ? "TON" : nil, cryptoAmount: ton ? price : nil, text: text.flatMap { $0.isEmpty ? nil : $0 }, entities: nil)
++            let messageId = generateEphemeralLocalMessageId(peerId: recipientPeerId, transaction: transaction, namespace: Namespaces.Message.Local)
++            let storeMessage = StoreMessage(id: messageId, customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: date, flags: [], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: accountPeerId, text: "", attributes: [], media: [TelegramMediaAction(action: action)])
++            let _ = transaction.addMessages([storeMessage], location: .Random)
++            return (name: name, messageId: messageId)
++        }
++        |> map { result -> Void in
++            let hadPremium = flashgramLocalProfile(recipientPeerId)?.premiumBadge == true
++            flashgramUpdateLocalProfile(recipientPeerId, { profile in
++                var profile = profile
++                profile.premiumBadge = true
++                return profile
++            })
++            flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: ton ? .gram : .stars, amount: -price, title: "Покупка: Telegram Premium, \(months) мес. → \(result.name)", date: date, messageIds: [result.messageId].compactMap { $0 }, peerId: recipientPeerId == accountPeerId ? nil : recipientPeerId, premiumPeerId: hadPremium ? nil : recipientPeerId))
++            return Void()
++        }
++        |> castError(FlashgramPurchaseError.self)
++    }
++}
++
++/// The card tells months by their days: a year is 365, and every month is 30.
++func flashgramPremiumDays(months: Int32) -> Int32 {
++    return months / 12 * 365 + months % 12 * 30
++}
++
++/// Telegram's own payment form, paid from the stars of this device. Nil when the real balance is shown or the payment
++/// is for something else: then Telegram goes on as usual.
++func flashgramLocalPurchase(account: Account, source: BotPaymentInvoiceSource) -> Signal<SendBotPaymentResult, SendBotPaymentFormError>? {
+     let accountPeerId = account.peerId
+-    let item: Signal<(gift: StarGift, price: Int64)?, NoError>
+-    let recipientPeerId: PeerId
+-    let text: String?
+-    let ton: Bool
++    let purchase: Signal<Void, FlashgramPurchaseError>
+     switch source {
+-    case let .starGift(_, includeUpgrade, peerId, giftId, giftText, _):
+-        ton = false
+-        recipientPeerId = peerId
+-        text = giftText
+-        item = _internal_cachedStarGifts(postbox: account.postbox)
++    case let .starGift(_, includeUpgrade, peerId, giftId, text, _):
++        guard flashgramPaysLocally(accountPeerId: accountPeerId, ton: false) else {
++            return nil
++        }
++        purchase = _internal_cachedStarGifts(postbox: account.postbox)
+         |> take(1)
+-        |> map { list -> (gift: StarGift, price: Int64)? in
++        |> castError(FlashgramPurchaseError.self)
++        |> mapToSignal { list -> Signal<Void, FlashgramPurchaseError> in
+             for case let .generic(gift) in list?.items ?? [] where gift.id == giftId {
+-                return (gift: .generic(gift), price: gift.price + (includeUpgrade ? gift.upgradeStars ?? 0 : 0))
++                return flashgramBuyGift(account: account, gift: .generic(gift), price: gift.price + (includeUpgrade ? gift.upgradeStars ?? 0 : 0), ton: false, recipientPeerId: peerId, text: text)
+             }
++            return .fail(.insufficientBalance)
++        }
++    case let .starGiftResale(slug, toPeerId, isTon, _, text, _):
++        guard flashgramPaysLocally(accountPeerId: accountPeerId, ton: isTon) else {
+             return nil
+         }
+-    case let .starGiftResale(slug, toPeerId, isTon, _, giftText, _):
+-        ton = isTon
+-        recipientPeerId = toPeerId
+-        text = giftText
+-        item = _internal_getUniqueStarGift(account: account, slug: slug)
+-        |> map { gift -> (gift: StarGift, price: Int64)? in
++        purchase = _internal_getUniqueStarGift(account: account, slug: slug)
++        |> take(1)
++        |> mapError { _ -> FlashgramPurchaseError in
++            return .insufficientBalance
++        }
++        |> mapToSignal { gift -> Signal<Void, FlashgramPurchaseError> in
+             guard let price = gift.resellAmounts?.first(where: { $0.currency == (isTon ? .ton : .stars) }) else {
+-                return nil
++                return .fail(.insufficientBalance)
+             }
+-            return (gift: .unique(flashgramLocalCopy(of: gift, ownerPeerId: toPeerId)), price: price.amount.value)
++            return flashgramBuyGift(account: account, gift: .unique(gift), price: price.amount.value, ton: isTon, recipientPeerId: toPeerId, text: text)
+         }
+-        |> `catch` { _ -> Signal<(gift: StarGift, price: Int64)?, NoError> in
+-            return .single(nil)
++    case let .premiumGift(peerId, option, text, _):
++        guard flashgramPaysLocally(accountPeerId: accountPeerId, ton: false) else {
++            return nil
+         }
++        purchase = flashgramBuyPremium(account: account, months: option.months, price: option.amount, ton: false, usdCents: 0, recipientPeerId: peerId, text: text)
+     default:
+         return nil
+     }
+-    guard flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) != nil else {
+-        return nil
++    return purchase
++    |> map { _ -> SendBotPaymentResult in
++        return .done(receiptMessageId: nil, subscriptionPeerId: nil, uniqueStarGift: nil)
+     }
+-    let postbox = account.postbox
+-    return item
+-    |> take(1)
+-    |> castError(SendBotPaymentFormError.self)
+-    |> mapToSignal { item -> Signal<SendBotPaymentResult, SendBotPaymentFormError> in
+-        guard let item, let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton), balance >= item.price else {
+-            return .fail(.generic)
+-        }
+-        flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: ton, value: balance - item.price)
+-        return postbox.transaction { transaction -> String in
+-            return transaction.getPeer(recipientPeerId)?.debugDisplayTitle ?? ""
+-        }
+-        |> mapToSignal { name -> Signal<Void, NoError> in
+-            let date = Int32(Date().timeIntervalSince1970)
+-            let operation = FlashgramOperation(accountPeerId: accountPeerId, kind: ton ? .gram : .gifts, amount: -item.price, title: "Покупка: \(flashgramGiftTitle(item.gift)) → \(recipientPeerId == accountPeerId ? "мне" : name)", date: date)
+-            flashgramAddOperation(operation)
+-            let delivery = FlashgramGiftDelivery(operationId: operation.uid, accountPeerId: accountPeerId, gift: item.gift, senderPeerId: accountPeerId, recipientPeerId: recipientPeerId, text: text.flatMap { $0.isEmpty ? nil : $0 }, date: date, title: operation.title)
+-            return flashgramDeliverGifts(postbox: postbox, accountPeerId: accountPeerId, deliveries: [delivery])
+-        }
+-        |> castError(SendBotPaymentFormError.self)
+-        |> map { _ -> SendBotPaymentResult in
+-            return .done(receiptMessageId: nil, subscriptionPeerId: nil, uniqueStarGift: nil)
+-        }
++    |> mapError { _ -> SendBotPaymentFormError in
++        return .generic
+     }
+ }
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+index 2248cfa7..11d8c2aa 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+@@ -1732,6 +1732,9 @@ public enum UpgradeStarGiftError {
+ }
+ 
+ func _internal_buyStarGift(account: Account, slug: String, peerId: EnginePeer.Id, price: CurrencyAmount?, hideName: Bool = true, text: String? = nil, entities: [MessageTextEntity]? = nil) -> Signal<Never, BuyStarGiftError> {
++    if let price, flashgramPaysLocally(accountPeerId: account.peerId, ton: price.currency == .ton) {
++        return flashgramBuyListedGift(account: account, slug: slug, price: price, recipientPeerId: peerId, text: text)
++    }
+     let source: BotPaymentInvoiceSource = .starGiftResale(slug: slug, toPeerId: peerId, ton: price?.currency == .ton, hideName: hideName, text: text, entities: entities)
+     return _internal_fetchBotPaymentForm(accountPeerId: account.peerId, postbox: account.postbox, network: account.network, source: source, themeParams: nil)
+     |> map(Optional.init)
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Payments/Stars.swift b/submodules/TelegramCore/Sources/TelegramEngine/Payments/Stars.swift
+index 5c838209..fe668b59 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Payments/Stars.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Payments/Stars.swift
+@@ -567,6 +567,62 @@ private func flashgramLocalBalanceOverride(accountPeerId: EnginePeer.Id, ton: Bo
+     return StarsAmount(value: amount, nanos: 0)
+ }
+ 
++/// Flashgram: the id of an operation of this device in the history starts with this, its uid follows.
++private let flashgramTransactionPrefix = "flashgram:"
++
++public func flashgramTransactionUid(_ transaction: StarsContext.State.Transaction) -> String? {
++    return transaction.id.hasPrefix(flashgramTransactionPrefix) ? String(transaction.id.dropFirst(flashgramTransactionPrefix.count)) : nil
++}
++
++/// Flashgram: the operations of this device in the form of Telegram's own history.
++private func flashgramLocalTransactions(account: Account, ton: Bool) -> Signal<[StarsContext.State.Transaction], NoError> {
++    let accountPeerId = account.peerId
++    let postbox = account.postbox
++    return flashgramLocalDataUpdates()
++    |> mapToSignal { _ -> Signal<[StarsContext.State.Transaction], NoError> in
++        let operations = flashgramBalanceOperations(accountPeerId: accountPeerId, ton: ton)
++        if operations.isEmpty {
++            return .single([])
++        }
++        return postbox.transaction { transaction -> [StarsContext.State.Transaction] in
++            return operations.compactMap { operation -> StarsContext.State.Transaction? in
++                guard let peer = operation.peerId.flatMap({ transaction.getPeer(PeerId($0)) }) ?? transaction.getPeer(accountPeerId) else {
++                    return nil
++                }
++                return StarsContext.State.Transaction(
++                    flags: [],
++                    id: "\(flashgramTransactionPrefix)\(operation.uid)",
++                    count: CurrencyAmount(amount: StarsAmount(value: operation.amount, nanos: 0), currency: ton ? .ton : .stars),
++                    date: operation.date,
++                    peer: .peer(EnginePeer(peer)),
++                    title: operation.title,
++                    description: operation.comment,
++                    photo: nil,
++                    transactionDate: nil,
++                    transactionUrl: nil,
++                    paidMessageId: nil,
++                    giveawayMessageId: nil,
++                    media: [],
++                    subscriptionPeriod: nil,
++                    starGift: nil,
++                    floodskipNumber: nil,
++                    starrefCommissionPermille: nil,
++                    starrefPeerId: nil,
++                    starrefAmount: nil,
++                    paidMessageCount: nil,
++                    premiumGiftMonths: nil,
++                    adsProceedsFromDate: nil,
++                    adsProceedsToDate: nil
++                )
++            }
++        }
++    }
++}
++
++private func flashgramWithLocalTransactions(_ transactions: [StarsContext.State.Transaction], _ localTransactions: [StarsContext.State.Transaction]) -> [StarsContext.State.Transaction] {
++    return flashgramMergedHistory(transactions, with: localTransactions, isLocal: { flashgramTransactionUid($0) != nil }, date: { $0.date })
++}
++
+ private final class StarsContextImpl {
+     private let account: Account
+     fileprivate let peerId: EnginePeer.Id
+@@ -580,6 +636,11 @@ private final class StarsContextImpl {
+     
+     private let disposable = MetaDisposable()
+     private var updateDisposable: Disposable?
++
++    // Flashgram: the operations of this device, and whether its balance is shown.
++    private var flashgramTransactions: [StarsContext.State.Transaction] = []
++    private var flashgramShowsLocalBalance = false
++    private let flashgramDisposable = MetaDisposable()
+     
+     init(account: Account, ton: Bool) {
+         assert(Queue.mainQueue().isCurrent())
+@@ -601,11 +662,32 @@ private final class StarsContextImpl {
+             self.updateState(StarsContext.State(flags: [], balance: balance, subscriptions: state.subscriptions, canLoadMoreSubscriptions: state.canLoadMoreSubscriptions, transactions: state.transactions, canLoadMoreTransactions: state.canLoadMoreTransactions, isLoading: false))
+             self.load(force: true)
+         })
++
++        self.flashgramDisposable.set((flashgramLocalTransactions(account: account, ton: ton)
++        |> deliverOnMainQueue).start(next: { [weak self] transactions in
++            guard let self else {
++                return
++            }
++            self.flashgramTransactions = transactions
++            let localBalance = flashgramLocalBalanceOverride(accountPeerId: self.account.peerId, ton: self.ton)
++            let showedLocalBalance = self.flashgramShowsLocalBalance
++            self.flashgramShowsLocalBalance = localBalance != nil
++            if let state = self._state {
++                self.updateState(state)
++            } else if let localBalance {
++                self.updateState(StarsContext.State(flags: [], balance: localBalance, subscriptions: [], canLoadMoreSubscriptions: false, transactions: [], canLoadMoreTransactions: false, isLoading: false))
++            }
++            if showedLocalBalance && localBalance == nil {
++                // The real balance is shown again.
++                self.load(force: true)
++            }
++        }))
+     }
+     
+     deinit {
+         assert(Queue.mainQueue().isCurrent())
+         self.disposable.dispose()
++        self.flashgramDisposable.dispose()
+         self.updateDisposable?.dispose()
+     }
+     
+@@ -640,7 +722,8 @@ private final class StarsContextImpl {
+             return
+         }
+         var transactions = state.transactions
+-        if addTransaction {
++        // Flashgram: what is paid from the balance of this device is already in its history.
++        if addTransaction && !self.flashgramShowsLocalBalance {
+             let count =  CurrencyAmount(amount: balance, currency: self.ton ? .ton : .stars)
+             transactions.insert(.init(flags: [.isLocal], id: "\(arc4random())", count: count, date: Int32(Date().timeIntervalSince1970), peer: .appStore, title: nil, description: nil, photo: nil, transactionDate: nil, transactionUrl: nil, paidMessageId: nil, giveawayMessageId: nil, media: [], subscriptionPeriod: nil, starGift: nil, floodskipNumber: nil, starrefCommissionPermille: nil, starrefPeerId: nil, starrefAmount: nil, paidMessageCount: nil, premiumGiftMonths: nil, adsProceedsFromDate: nil, adsProceedsToDate: nil), at: 0)
+         }
+@@ -659,6 +742,7 @@ private final class StarsContextImpl {
+         if let flashgramBalance = flashgramLocalBalanceOverride(accountPeerId: self.account.peerId, ton: self.ton) {
+             state.balance = flashgramBalance
+         }
++        state.transactions = flashgramWithLocalTransactions(state.transactions, self.flashgramTransactions)
+         self._state = state
+         self._statePromise.set(.single(state))
+     }
+@@ -1204,6 +1288,10 @@ private final class StarsTransactionsContextImpl {
+     
+     private let disposable = MetaDisposable()
+     private var stateDisposable: Disposable?
++
++    // Flashgram: the operations of this device that belong in this list.
++    private var flashgramTransactions: [StarsContext.State.Transaction] = []
++    private let flashgramDisposable = MetaDisposable()
+     
+     init(account: Account, subject: StarsTransactionsContext.Subject, mode: StarsTransactionsContext.Mode) {
+         assert(Queue.mainQueue().isCurrent())
+@@ -1304,11 +1392,32 @@ private final class StarsTransactionsContextImpl {
+                 }
+             })
+         }
++
++        if self.peerId == account.peerId {
++            self.flashgramDisposable.set((flashgramLocalTransactions(account: account, ton: self.ton)
++            |> deliverOnMainQueue).start(next: { [weak self] transactions in
++                guard let self else {
++                    return
++                }
++                self.flashgramTransactions = transactions.filter { transaction in
++                    switch mode {
++                    case .all:
++                        return true
++                    case .incoming:
++                        return transaction.count.amount > StarsAmount.zero
++                    case .outgoing:
++                        return transaction.count.amount < StarsAmount.zero
++                    }
++                }
++                self.updateState(self._state)
++            }))
++        }
+     }
+     
+     deinit {
+         assert(Queue.mainQueue().isCurrent())
+         self.disposable.dispose()
++        self.flashgramDisposable.dispose()
+         self.stateDisposable?.dispose()
+     }
+     
+@@ -1345,6 +1454,8 @@ private final class StarsTransactionsContextImpl {
+     }
+     
+     private func updateState(_ state: StarsTransactionsContext.State) {
++        var state = state
++        state.transactions = flashgramWithLocalTransactions(state.transactions, self.flashgramTransactions)
+         self._state = state
+         self._statePromise.set(.single(state))
+     }
+diff --git a/submodules/TelegramUI/Components/Gifts/GiftSetupScreen/Sources/GiftSetupScreen.swift b/submodules/TelegramUI/Components/Gifts/GiftSetupScreen/Sources/GiftSetupScreen.swift
+index 5467fd38..0c4a9d2e 100644
+--- a/submodules/TelegramUI/Components/Gifts/GiftSetupScreen/Sources/GiftSetupScreen.swift
++++ b/submodules/TelegramUI/Components/Gifts/GiftSetupScreen/Sources/GiftSetupScreen.swift
+@@ -352,7 +352,9 @@ private final class GiftSetupScreenComponent: Component {
+                         
+             switch component.subject {
+             case let .premium(product):
+-                if self.payWithStars, let starsPrice = product.starsPrice, let peer = self.peerMap[component.peerId] {
++                if flashgramPaysLocally(context: component.context) {
++                    self.proceedWithFlashgramPremium(product)
++                } else if self.payWithStars, let starsPrice = product.starsPrice, let peer = self.peerMap[component.peerId] {
+                     if let balance = component.context.starsContext?.currentState?.balance, balance.value < starsPrice {
+                         self.proceedWithStarGift()
+                     } else {
+@@ -383,6 +385,57 @@ private final class GiftSetupScreenComponent: Component {
+             }
+         }
+         
++        /// Flashgram: Premium paid from the balances of this device; the card of the gift appears in the chat here only.
++        private func proceedWithFlashgramPremium(_ product: PremiumGiftProduct) {
++            guard let component = self.component else {
++                return
++            }
++            var text = NSAttributedString()
++            if let inputPanelView = self.inputPanel.view as? MessageInputPanelComponent.View, case let .text(value) = inputPanelView.getSendMessageInput() {
++                text = value
++            }
++            let peerId = component.peerId
++            var openReal: (() -> Void)?
++            if product.storeProduct != nil {
++                openReal = { [weak self] in
++                    self?.proceedWithPremiumGift()
++                }
++            }
++            flashgramPresentPremiumPurchase(context: component.context, recipientPeerId: peerId, months: product.months, stars: product.starsPrice, text: text.string, openReal: openReal, present: { [weak self] alert in
++                self?.environment?.controller()?.present(alert, in: .window(.root))
++            }, push: { [weak self] screen in
++                self?.environment?.controller()?.push(screen)
++            }, started: { [weak self] in
++                self?.inProgress = true
++                self?.state?.updated()
++            }, finished: { [weak self] isBought in
++                guard let self, let controller = self.environment?.controller() else {
++                    return
++                }
++                self.inProgress = false
++                self.state?.updated()
++                guard isBought else {
++                    return
++                }
++                component.completion?()
++                guard let navigationController = controller.navigationController as? NavigationController else {
++                    controller.dismiss()
++                    return
++                }
++                var controllers = navigationController.viewControllers.filter { !($0 is GiftSetupScreen) && !($0 is GiftOptionsScreenProtocol) && !($0 is PeerInfoScreen) && !($0 is ContactSelectionController) }
++                let isChatOpen = controllers.contains(where: { controller in
++                    if let chatController = controller as? ChatController, case .peer(id: peerId) = chatController.chatLocation {
++                        return true
++                    }
++                    return false
++                })
++                if !isChatOpen {
++                    controllers.append(component.context.sharedContext.makeChatController(context: component.context, chatLocation: .peer(id: peerId), subject: nil, botStart: nil, mode: .standard(.default), params: nil))
++                }
++                navigationController.setViewControllers(controllers, animated: true)
++            })
++        }
++        
+         private func proceedWithPremiumGift() {
+             guard !self.inProgress, let component = self.component, case let .premium(product) = component.subject, let storeProduct = product.storeProduct, let inAppPurchaseManager = component.context.inAppPurchaseManager else {
+                 return
+@@ -530,7 +583,7 @@ private final class GiftSetupScreenComponent: Component {
+                     finalPrice = option.amount
+                     source = .premiumGift(peerId: peerId, option: option, text: textInputText.string, entities: entities)
+                 } else {
+-                    fatalError()
++                    return
+                 }
+             case let .starGift(starGift, _):
+                 finalPrice = starGift.price
+@@ -552,19 +605,29 @@ private final class GiftSetupScreenComponent: Component {
+                 
+                 let completion = component.completion
+                 
+-                let signal = BotCheckoutController.InputData.fetch(context: component.context, source: source)
+-                |> `catch` { error -> Signal<BotCheckoutController.InputData, SendBotPaymentFormError> in
+-                    switch error {
+-                    case .disallowedStarGifts:
+-                        return .fail(.disallowedStarGift)
+-                    case .starGiftsUserLimit:
+-                        return .fail(.starGiftUserLimit)
+-                    default:
+-                        return .fail(.generic)
++                // Flashgram: the balance of this device needs no form from Telegram.
++                let formId: Signal<Int64, SendBotPaymentFormError>
++                if flashgramPaysLocally(accountPeerId: component.context.account.peerId, ton: false) {
++                    formId = .single(0)
++                } else {
++                    formId = BotCheckoutController.InputData.fetch(context: component.context, source: source)
++                    |> `catch` { error -> Signal<BotCheckoutController.InputData, SendBotPaymentFormError> in
++                        switch error {
++                        case .disallowedStarGifts:
++                            return .fail(.disallowedStarGift)
++                        case .starGiftsUserLimit:
++                            return .fail(.starGiftUserLimit)
++                        default:
++                            return .fail(.generic)
++                        }
++                    }
++                    |> map { inputData -> Int64 in
++                        return inputData.form.id
+                     }
+                 }
+-                |> mapToSignal { inputData -> Signal<SendBotPaymentResult, SendBotPaymentFormError> in
+-                    return component.context.engine.payments.sendStarsPaymentForm(formId: inputData.form.id, source: source)
++                let signal = formId
++                |> mapToSignal { formId -> Signal<SendBotPaymentResult, SendBotPaymentFormError> in
++                    return component.context.engine.payments.sendStarsPaymentForm(formId: formId, source: source)
+                 }
+                 |> deliverOnMainQueue
+                                 
+@@ -700,7 +763,13 @@ private final class GiftSetupScreenComponent: Component {
+                 })
+             }
+             
+-            if starsState.balance < StarsAmount(value: finalPrice, nanos: 0) {
++            if flashgramPaysLocally(accountPeerId: context.account.peerId, ton: false), let balance = flashgramLocalBalance(accountPeerId: context.account.peerId, ton: false), balance < finalPrice {
++                flashgramPresentInsufficientBalance(context: context, required: finalPrice, ton: false, present: { alert in
++                    environment.controller()?.present(alert, in: .window(.root))
++                }, push: { screen in
++                    environment.controller()?.push(screen)
++                })
++            } else if starsState.balance < StarsAmount(value: finalPrice, nanos: 0) {
+                 let _ = (self.optionsPromise.get()
+                 |> filter { $0 != nil }
+                 |> take(1)
+diff --git a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewBuyGift.swift b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewBuyGift.swift
+index 7ff1edc6..7e37bfd4 100644
+--- a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewBuyGift.swift
++++ b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewBuyGift.swift
+@@ -24,6 +24,8 @@ public func buyStarGiftImpl(
+     purchaseSentFromWallet: (() -> Void)? = nil,
+     completion: @escaping () -> Void
+ ) {
++    // Flashgram: a listing paid from the balances of this device.
++    let uniqueGift = flashgramLocalListing(uniqueGift, accountPeerId: context.account.peerId, rates: FlashgramRates(context: context))
+     if uniqueGift.flags.contains(.isOnchainSale) {
+         // An on-chain lot cannot go through the resale invoice; it is paid from the user's wallet, and the gift goes
+         // to the recipient's address.
+@@ -68,6 +70,39 @@ public func buyStarGiftImpl(
+             finalPrice = resellAmount
+         }
+         
++        let isTon = finalPrice.currency == .ton
++        if flashgramPaysLocally(accountPeerId: context.account.peerId, ton: isTon) {
++            let insufficientBalance: () -> Void = {
++                beforeCompletion()
++                updateProgress(false)
++                guard let controller = getController() else {
++                    return
++                }
++                flashgramPresentInsufficientBalance(context: context, required: finalPrice.amount.value, ton: isTon, present: { [weak controller] alert in
++                    controller?.present(alert, in: .window(.root))
++                }, push: { [weak controller] screen in
++                    (controller?.navigationController as? NavigationController)?.pushViewController(screen)
++                })
++            }
++            guard let balance = flashgramLocalBalance(accountPeerId: context.account.peerId, ton: isTon), balance >= finalPrice.amount.value else {
++                insufficientBalance()
++                return
++            }
++            updateProgress(true)
++            let _ = (flashgramBuyGift(account: context.account, gift: .unique(uniqueGift), price: finalPrice.amount.value, ton: isTon, recipientPeerId: recipientPeerId, text: message.text)
++            |> deliverOnMainQueue).startStandalone(error: { _ in
++                insufficientBalance()
++            }, completed: {
++                context.starsContext?.load(force: true)
++                context.tonContext?.load(force: true)
++                beforeCompletion()
++                // The lot leaves the list it was opened from.
++                purchaseSentFromWallet?()
++                completion()
++            })
++            return
++        }
++        
+         let proceed: () -> Void = {
+             updateProgress(true)
+             
+diff --git a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewOnchainSale.swift b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewOnchainSale.swift
+index 371f5505..968b98d7 100644
+--- a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewOnchainSale.swift
++++ b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewOnchainSale.swift
+@@ -144,6 +144,15 @@ public func unlistStarGiftOnchainWithSigningAccess(context: AccountContext, gift
+ /// The user's Grams as the gift screens show them: the built-in wallet's balance plus the Gram earnings available to
+ /// withdraw, in nanotons. The earnings are requested on subscription, not when the signal is made.
+ public func giftGramsBalance(context: AccountContext) -> Signal<Int64, NoError> {
++    let accountPeerId = context.account.peerId
++    return combineLatest(realGiftGramsBalance(context: context), flashgramLocalDataUpdates())
++    |> map { balance, _ -> Int64 in
++        return flashgramDisplayedGramBalance(accountPeerId: accountPeerId) ?? balance
++    }
++    |> distinctUntilChanged
++}
++
++private func realGiftGramsBalance(context: AccountContext) -> Signal<Int64, NoError> {
+     return deferred {
+         let earningsContext = context.engine.payments.peerStarsRevenueContext(peerId: context.account.peerId, ton: true)
+         let earnings: Signal<Int64, NoError> = earningsContext.state
+@@ -414,6 +423,14 @@ public func giftOnchainSaleErrorAlert(context: AccountContext, error: GiftOnchai
+ /// Not enough Grams to buy a gift for `required` nanotons: the on-chain purchase's alert, which offers the wallet.
+ /// Also shown by the TON purchase paths that do not go on-chain, so that none of them offers a Fragment top-up.
+ public func presentGiftInsufficientGramsAlert(context: AccountContext, required: Int64, controller: ViewController) {
++    if flashgramPaysLocally(accountPeerId: context.account.peerId, ton: true) {
++        flashgramPresentInsufficientBalance(context: context, required: required, ton: true, present: { alert in
++            controller.present(alert, in: .window(.root))
++        }, push: { [weak controller] screen in
++            controller?.push(screen)
++        })
++        return
++    }
+     presentGiftOnchainSaleError(context: context, error: .wallet(.insufficientBalance(required: required)), controller: controller)
+ }
+ 
+diff --git a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewScreen.swift b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewScreen.swift
+index f2e6317e..ce4f78f2 100644
+--- a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewScreen.swift
++++ b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewScreen.swift
+@@ -1161,16 +1161,24 @@ private final class GiftViewSheetContent: CombinedComponent {
+                     self?.shareGift()
+                 }))
+             }
+-            items.append(item("Изменить…", "Chat/Context Menu/Settings", false, { [weak self] in
++            let openScreen: (FlashgramScreen) -> Void = { [weak self] screen in
+                 guard let self, let controller = self.getController() as? GiftViewScreen, let navigationController = controller.navigationController as? NavigationController else {
+                     return
+                 }
+-                let screen = self.context.sharedContext.makeFlashgramScreen(context: self.context, screen: .gift(uid: uid))
++                let screen = self.context.sharedContext.makeFlashgramScreen(context: self.context, screen: screen)
+                 controller.dismissAnimated()
+                 Queue.mainQueue().after(0.4) {
+                     navigationController.pushViewController(screen)
+                 }
++            }
++            items.append(item("Изменить…", "Chat/Context Menu/Settings", false, {
++                openScreen(.gift(uid: uid))
+             }))
++            if gift.ownerId == self.context.account.peerId.toInt64() {
++                items.append(item("Крафт…", "Chat/Context Menu/Customize", false, {
++                    openScreen(.craft)
++                }))
++            }
+             items.append(item("Удалить", "Chat/Context Menu/Delete", true, { [weak self] in
+                 self?.deleteFlashgramGift(gift)
+             }))
+@@ -3019,7 +3027,9 @@ private final class GiftViewSheetContent: CombinedComponent {
+             let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
+             let giftTitle = "\(uniqueGift.title) #\(formatCollectibleNumber(uniqueGift.number, dateTimeFormat: presentationData.dateTimeFormat))"
+             
+-            if let resellTooEarlyTimestamp = self.resellTooEarlyTimestamp {
++            // Flashgram: a purchase from the balances of this device asks nothing from Telegram.
++            let paysLocally = flashgramPaysLocally(context: context)
++            if let resellTooEarlyTimestamp = self.resellTooEarlyTimestamp, !paysLocally {
+                 let dateString = stringForFullDate(timestamp: resellTooEarlyTimestamp, strings: presentationData.strings, dateTimeFormat: presentationData.dateTimeFormat)
+                 let alertController = textAlertController(
+                     context: context,
+@@ -3034,7 +3044,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+                 return
+             }
+             
+-            guard self.buyForm != nil || uniqueGift.flags.contains(.isOnchainSale) else {
++            guard paysLocally || self.buyForm != nil || uniqueGift.flags.contains(.isOnchainSale) else {
+                 let alertController = textAlertController(
+                     context: context,
+                     title: nil,
+@@ -3083,7 +3093,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+                         return
+                     }
+                     
+-                    if uniqueGift.flags.contains(.isOnchainSale) {
++                    if uniqueGift.flags.contains(.isOnchainSale) && !flashgramPaysLocally(accountPeerId: context.account.peerId, ton: true) {
+                         // The purchase is only sent: the "purchase sent" toast already says the gift arrives once the
+                         // network confirms it, so there is nothing to celebrate or navigate to yet.
+                         controller.onchainPurchaseSent?(uniqueGift)
+@@ -8004,6 +8014,11 @@ public class GiftViewScreen: ViewControllerComponentContainer {
+                             guard let self, let starsContext = context.starsContext, let navigationController = self.navigationController as? NavigationController else {
+                                 return
+                             }
++                            if flashgramPaysLocally(accountPeerId: context.account.peerId, ton: isOnchainSale || self.balanceCurrency == .ton) {
++                                navigationController.pushViewController(context.sharedContext.makeFlashgramScreen(context: context, screen: .money))
++                                self.dismissAnimated()
++                                return
++                            }
+                             if isOnchainSale {
+                                 navigationController.pushViewController(context.sharedContext.makeWalletScreen(context: context, opensCollectibles: false))
+                                 self.dismissAnimated()
+diff --git a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewStarsResaleTonPayment.swift b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewStarsResaleTonPayment.swift
+index 5178c0f0..196a3e88 100644
+--- a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewStarsResaleTonPayment.swift
++++ b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewStarsResaleTonPayment.swift
+@@ -13,6 +13,9 @@ import GiftSetupScreen
+ /// a listing priced in Stars that is not an on-chain lot, bought for oneself or another user (not a channel), by a
+ /// user whose wallet is set up.
+ func canPayStarsResaleWithWalletGrams(context: AccountContext, gift: StarGift.UniqueGift, recipientPeerId: EnginePeer.Id) -> Bool {
++    if flashgramPaysLocally(context: context) {
++        return false
++    }
+     guard let data = context.currentAppConfiguration.with({ $0 }).data, let enabled = data["stars_resale_ton_topup_enabled"] as? Bool, enabled else {
+         return false
+     }
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift
+index eca2edd5..8e4232fd 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift
+@@ -981,16 +981,24 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
+     if let walletContext = context.walletContext {
+         walletBalance = combineLatest(walletContext.state, flashgramLocalDataUpdates())
+         |> map { state, _ -> Int64? in
++            // Flashgram: the balance set on this device, when there is one.
++            if let balance = flashgramDisplayedGramBalance(accountPeerId: context.account.peerId) {
++                return balance
++            }
+             guard case .wallet = state.phase else {
+                 return nil
+             }
+-            // Flashgram: the balance set on this device, when there is one.
+-            return flashgramDisplayedGramBalance(accountPeerId: context.account.peerId) ?? state.balance.currentValue
++            return state.balance.currentValue
+         }
+         |> distinctUntilChanged
+     } else {
+         walletBalance = .single(nil)
+     }
++    // Flashgram: a change made on this device reaches the open screen at once.
++    let localWalletBalance: Signal<Int64?, NoError> = combineLatest(walletBalance, flashgramLocalDataUpdates())
++    |> map { walletBalance, _ -> Int64? in
++        return walletBalance
++    }
+     
+     let profileGiftsContext = ProfileGiftsContext(account: context.account, peerId: peerId)
+     
+@@ -1035,7 +1043,7 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
+         starsState,
+         tonState,
+         businessConnectedBot,
+-        walletBalance
++        localWalletBalance
+     )
+     |> map { peerView, accountsAndPeers, accountSessions, privacySettings, sharedPreferences, notifications, stickerPacks, hasPassport, accountPreferences, suggestions, limits, hasPassword, isPowerSavingEnabled, hasStories, bots, personalChannel, starsState, tonState, businessConnectedBot, walletBalance -> PeerInfoScreenData in
+         let (notificationExceptions, notificationsAuthorizationStatus, notificationsWarningSuppressed, contactsWarning) = notifications
+@@ -1594,11 +1602,14 @@ public func peerInfoScreenData(
+             if isMyProfile, peerId == context.account.peerId, let walletContext = context.walletContext {
+                 walletBalance = combineLatest(walletContext.state, flashgramLocalDataUpdates())
+                 |> map { state, _ -> Int64? in
++                    if let balance = flashgramDisplayedGramBalance(accountPeerId: context.account.peerId) {
++                        return balance
++                    }
+                     guard case .wallet = state.phase,
+                           WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 }).isAvailable else {
+                         return nil
+                     }
+-                    return flashgramDisplayedGramBalance(accountPeerId: context.account.peerId) ?? state.balance.currentValue
++                    return state.balance.currentValue
+                 }
+                 |> distinctUntilChanged
+             } else {
+@@ -1629,10 +1640,11 @@ public func peerInfoScreenData(
+                 premiumGiftOptions,
+                 webAppPermissions,
+                 savedMusicContext.state,
+-                combineLatest(businessConnectedBot, walletBalance, agentState)
++                // Flashgram: a change made on this device reaches the open profile at once.
++                combineLatest(businessConnectedBot, walletBalance, agentState, flashgramLocalDataUpdates())
+             )
+             |> mapToSignal { peerView, availablePanes, globalNotificationSettings, encryptionKeyFingerprint, status, hasStories, hasStoryArchive, recommendedBots, accountIsPremium, savedMessagesPeer, hasSavedMessagesChats, hasSavedMessages, hasSavedMessageTags, hasBotPreviewItems, personalChannel, privacySettings, starsRevenueContextAndState, revenueContextAndState, premiumGiftOptions, webAppPermissions, savedMusicState, businessConnectedBotAndWalletBalanceAndAgentState -> Signal<PeerInfoScreenData, NoError> in
+-                let (businessConnectedBot, walletBalance, agentState) = businessConnectedBotAndWalletBalanceAndAgentState
++                let (businessConnectedBot, walletBalance, agentState, _) = businessConnectedBotAndWalletBalanceAndAgentState
+                 var availablePanes = availablePanes
+                 if isMyProfile {
+                     availablePanes?.insert(.stories, at: 0)
+@@ -1936,7 +1948,8 @@ public func peerInfoScreenData(
+             let personalChannel = peerInfoPersonalOrLinkedChannel(context: context, peerId: peerId, isSettings: false)
+             let personalChannelAndFirstWelcomeMessageText = combineLatest(
+                 personalChannel,
+-                peerInfoFirstWelcomeMessageText(context: context, peerId: peerId)
++                peerInfoFirstWelcomeMessageText(context: context, peerId: peerId),
++                flashgramLocalDataUpdates()
+             )
+             
+             let forcedLinkedCommunityId = Atomic<EnginePeer.Id?>(value: nil)
+@@ -1964,7 +1977,7 @@ public func peerInfoScreenData(
+                 personalChannelAndFirstWelcomeMessageText
+             )
+             |> mapToSignal { peerView, availablePanes, globalNotificationSettings, status, currentInvitationsContext, invitations, currentRequestsContext, requests, hasStories, accountIsPremium, recommendedChannels, hasSavedMessages, hasSavedMessagesChats, hasSavedMessageTags, isPremiumRequiredForStoryPosting, starsRevenueContextAndState, revenueContextAndState, profileGiftsState, personalChannelAndFirstWelcomeMessageText -> Signal<PeerInfoScreenData, NoError> in
+-                let (personalChannel, firstWelcomeMessageText) = personalChannelAndFirstWelcomeMessageText
++                let (personalChannel, firstWelcomeMessageText, _) = personalChannelAndFirstWelcomeMessageText
+ 
+                 if let channel = peerViewMainPeer(peerView) as? TelegramChannel, channel.hasPermission(.manageWelcomeMessages) {
+                     let wasRefreshed = didRefreshWelcomeMessages.swap(true)
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoHeaderNode.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoHeaderNode.swift
+index e0f1b153..ab3ed7cc 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoHeaderNode.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoHeaderNode.swift
+@@ -1314,9 +1314,15 @@ final class PeerInfoHeaderNode: ASDisplayNode {
+             smallTitleAttributes = MultiScaleTextState.Attributes(font: Font.medium(28.0), color: .white, shadowColor: titleShadowColor)
+             
+             if self.isSettings, case let .user(user) = peer {
+-                var subtitle = formatPhoneNumber(context: self.context, number: user.phone ?? "")
++                // Flashgram: the number and the username of this device are shown here too.
++                let localProfile = flashgramLocalProfile(user.id)
++                var displayedPhone = user.phone ?? ""
++                if let localPhone = localProfile?.phone, !localPhone.isEmpty {
++                    displayedPhone = localPhone
++                }
++                var subtitle = formatPhoneNumber(context: self.context, number: displayedPhone)
+                 
+-                if let mainUsername = user.addressName, !mainUsername.isEmpty {
++                if let mainUsername = user.addressName ?? localProfile?.usernames.first, !mainUsername.isEmpty {
+                     subtitle = "\(subtitle) • @\(mainUsername)"
+                 }
+                 subtitleStringText = subtitle
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+index 7dcf0dc0..5b0df5b3 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+@@ -180,7 +180,11 @@ func infoItems(
+             ))
+         }
+         
+-        if let phone = user.phone {
++        // Flashgram: the number and the usernames the user set for this profile on this device.
++        let localProfile = flashgramLocalProfile(user.id)
++        let localPhone = (localProfile?.phone ?? "").isEmpty ? nil : localProfile?.phone
++        let localUsernames = localProfile?.usernames ?? []
++        if let phone = localPhone ?? user.phone {
+             let formattedPhone = formatPhoneNumber(context: context, number: phone)
+             let label: String
+             if formattedPhone.hasPrefix("+888 ") {
+@@ -196,11 +200,13 @@ func infoItems(
+                 interaction.requestLayout(animated)
+             }))
+         }
+-        if let mainUsername = user.addressName {
++        if let mainUsername = user.addressName ?? localUsernames.first {
++            // A username of this device opens the card with its price instead of a link that leads nowhere.
++            let isRealUsername = user.addressName != nil
+             var additionalUsernames: String?
+-            let usernames = user.usernames.filter { $0.isActive && $0.username != mainUsername }
++            let usernames = user.usernames.filter { $0.isActive && $0.username != mainUsername }.map { $0.username } + localUsernames.filter { $0 != mainUsername }
+             if !usernames.isEmpty {
+-                additionalUsernames = presentationData.strings.Profile_AdditionalUsernames(String(usernames.map { "@\($0.username)" }.joined(separator: ", "))).string
++                additionalUsernames = presentationData.strings.Profile_AdditionalUsernames(String(usernames.map { "@\($0)" }.joined(separator: ", "))).string
+             }
+             
+             items[currentPeerInfoSection]!.append(
+@@ -210,9 +216,9 @@ func infoItems(
+                     text: "@\(mainUsername)",
+                     additionalText: additionalUsernames,
+                     textColor: .accent,
+-                    icon: .qrCode,
++                    icon: isRealUsername ? .qrCode : nil,
+                     action: { _, progress in
+-                        interaction.openUsername(mainUsername, true, progress)
++                        interaction.openUsername(mainUsername, isRealUsername, progress)
+                     }, linkItemAction: { type, item, _, _, progress in
+                         if case .tap = type {
+                             if case let .mention(username) = item {
+@@ -699,11 +705,14 @@ func infoItems(
+                 items[currentPeerInfoSection]!.append(PeerInfoScreenCommentItem(id: ItemUsernameInfo, text: presentationData.strings.PeerInfo_PrivateShareLinkInfo))
+             }
+         } else {
+-            if let mainUsername = channel.addressName {
++            // Flashgram: with the usernames the user set for this channel on this device.
++            let localUsernames = flashgramLocalProfile(channel.id)?.usernames ?? []
++            if let mainUsername = channel.addressName ?? localUsernames.first {
++                let isRealUsername = channel.addressName != nil
+                 var additionalUsernames: String?
+-                let usernames = channel.usernames.filter { $0.isActive && $0.username != mainUsername }
++                let usernames = channel.usernames.filter { $0.isActive && $0.username != mainUsername }.map { $0.username } + localUsernames.filter { $0 != mainUsername }
+                 if !usernames.isEmpty {
+-                    additionalUsernames = presentationData.strings.Profile_AdditionalUsernames(String(usernames.map { "@\($0.username)" }.joined(separator: ", "))).string
++                    additionalUsernames = presentationData.strings.Profile_AdditionalUsernames(String(usernames.map { "@\($0)" }.joined(separator: ", "))).string
+                 }
+                 
+                 items[currentPeerInfoSection]!.append(
+@@ -713,9 +722,9 @@ func infoItems(
+                         text: "https://t.me/\(mainUsername)",
+                         additionalText: additionalUsernames,
+                         textColor: .accent,
+-                        icon: .qrCode,
++                        icon: isRealUsername ? .qrCode : nil,
+                         action: { _, progress in
+-                            interaction.openUsername(mainUsername, true, progress)
++                            interaction.openUsername(mainUsername, isRealUsername, progress)
+                         }, longTapAction: { sourceNode in
+                             interaction.openPeerInfoContextMenu(.link(customLink: nil), sourceNode, nil)
+                         }, linkItemAction: { type, item, sourceNode, sourceRect, progress in
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenOpenPhone.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenOpenPhone.swift
+index c2789561..77ee53b5 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenOpenPhone.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenOpenPhone.swift
+@@ -16,7 +16,9 @@ extension PeerInfoScreenNode {
+         }
+         
+         let formattedPhoneNumber = formatPhoneNumber(context: self.context, number: value)
+-        if gesture == nil, formattedPhoneNumber.hasPrefix("+888") {
++        // Flashgram: a number with a price set on this device opens the same card.
++        let hasLocalPrice = flashgramLocalProfile(self.peerId)?.collectible(value.filter { "0123456789".contains($0) }) != nil
++        if gesture == nil, formattedPhoneNumber.hasPrefix("+888") || hasLocalPrice {
+             let collectibleInfo = Promise<CollectibleItemInfoScreenInitialData?>()
+             collectibleInfo.set(self.context.sharedContext.makeCollectibleItemInfoScreenInitialData(context: self.context, peerId: self.peerId, subject: .phoneNumber(value)))
+             
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenOpenUsername.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenOpenUsername.swift
+index c66c500b..7e1c2404 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenOpenUsername.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenOpenUsername.swift
+@@ -16,7 +16,7 @@ extension PeerInfoScreenNode {
+         guard let peer = self.data?.peer else {
+             return
+         }
+-        guard let username = peer.addressName else {
++        guard let username = peer.addressName ?? flashgramLocalProfile(peer.id)?.usernames.first else {
+             return
+         }
+         
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
+index fc2a50f5..97f3a9d0 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
+@@ -308,7 +308,9 @@ extension PeerInfoScreenNode {
+                 push(self.context.sharedContext.makeStarsTransactionsScreen(context: self.context, starsContext: tonContext))
+             }
+         case .wallet:
+-            guard WalletConfiguration.with(appConfiguration: self.context.currentAppConfiguration.with { $0 }).isAvailable else {
++            // Flashgram: the card with the balance of this device opens everywhere.
++            let hasLocalWallet = self.context.walletContext != nil && flashgramDisplayedGramBalance(accountPeerId: self.context.account.peerId) != nil
++            guard hasLocalWallet || WalletConfiguration.with(appConfiguration: self.context.currentAppConfiguration.with { $0 }).isAvailable else {
+                 // `wallet_available` can be stale (the `updateConfig` that turns it on is not replayed to an app that
+                 // was offline, and the periodic refresh is hourly), so the server is asked once before saying so.
+                 if self.isRefreshingWalletAvailability {
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
+index db6637da..f78aca23 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
+@@ -155,7 +155,8 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
+             interaction.openSettings(.profile)
+         }))
+         
+-        if WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 }).isAvailable {
++        // Flashgram: with a balance of this device the wallet is there even where Telegram has not turned it on.
++        if WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 }).isAvailable || (context.walletContext != nil && flashgramDisplayedGramBalance(accountPeerId: context.account.peerId) != nil) {
+             let balanceText: NSAttributedString
+             if let balance = settings.walletBalance, balance > 10_000_000 {
+                 var formattedLabel = formatTonAmountText(balance, dateTimeFormat: presentationData.dateTimeFormat)
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoVisualMediaPaneNode/Sources/PeerInfoGiftsPaneNode.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoVisualMediaPaneNode/Sources/PeerInfoGiftsPaneNode.swift
+index e0aed0d5..2e8e586d 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoVisualMediaPaneNode/Sources/PeerInfoGiftsPaneNode.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoVisualMediaPaneNode/Sources/PeerInfoGiftsPaneNode.swift
+@@ -1021,6 +1021,12 @@ public final class PeerInfoGiftsPaneNode: ASDisplayNode, PeerInfoPaneNode, PeerI
+                 }
+                 self.parentController?.push(self.context.sharedContext.makeFlashgramScreen(context: self.context, screen: .gift(uid: uid)))
+             }),
++            item("Крафт…", "Chat/Context Menu/Customize", false, { [weak self] in
++                guard let self else {
++                    return
++                }
++                self.parentController?.push(self.context.sharedContext.makeFlashgramScreen(context: self.context, screen: .craft))
++            }),
+             item("Удалить", "Chat/Context Menu/Delete", true, {
+                 flashgramRemoveProfileGifts(uids: [uid])
+             })
+diff --git a/submodules/TelegramUI/Components/Settings/PeerNameColorScreen/Sources/UserApperanceScreen.swift b/submodules/TelegramUI/Components/Settings/PeerNameColorScreen/Sources/UserApperanceScreen.swift
+index 606b8766..e4a07ed2 100644
+--- a/submodules/TelegramUI/Components/Settings/PeerNameColorScreen/Sources/UserApperanceScreen.swift
++++ b/submodules/TelegramUI/Components/Settings/PeerNameColorScreen/Sources/UserApperanceScreen.swift
+@@ -502,7 +502,7 @@ final class UserAppearanceScreenComponent: Component {
+                 uniqueGift = gift
+             }
+             
+-            guard let uniqueGift else {
++            guard let uniqueGift = uniqueGift.flatMap({ flashgramLocalListing($0, accountPeerId: component.context.account.peerId, rates: FlashgramRates(context: component.context)) }) else {
+                 return
+             }
+             
+@@ -620,7 +620,7 @@ final class UserAppearanceScreenComponent: Component {
+                             let alertController = textAlertController(context: component.context, title: nil, text: presentationData.strings.Gift_Buy_ErrorUnknown, actions: [TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})], parseMarkdown: true)
+                             controller.present(alertController, in: .window(.root))
+                         }
+-                    }, completed: { [weak self] in
++                    }, completed: { [weak self, weak controller] in
+                         guard let self else {
+                             return
+                         }
+@@ -628,7 +628,13 @@ final class UserAppearanceScreenComponent: Component {
+                         self.selectedProfileGift = nil
+                         
+                         self.isApplyingSettings = false
+-                        self.applySettings()
++                        if flashgramPaysLocally(accountPeerId: component.context.account.peerId, ton: finalPrice.currency == .ton) {
++                            // The gift is only on this device, so Telegram cannot wear it: its card does.
++                            self.state?.updated()
++                            controller?.present(textAlertController(context: component.context, title: "Готово", text: "Подарок в твоём профиле. Чтобы надеть его, открой подарок и нажми «Надеть».", actions: [TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})]), in: .window(.root))
++                        } else {
++                            self.applySettings()
++                        }
+                         
+                         Queue.mainQueue().after(2.5) {
+                             switch finalPrice.currency {
+@@ -641,7 +647,13 @@ final class UserAppearanceScreenComponent: Component {
+                     })
+                 }
+                 
+-                if resellAmount.currency == .stars, let starsContext = component.context.starsContext, let starsState = starsContext.currentState, starsState.balance < resellAmount.amount {
++                if resellAmount.currency == .stars, flashgramPaysLocally(accountPeerId: component.context.account.peerId, ton: false), let balance = flashgramLocalBalance(accountPeerId: component.context.account.peerId, ton: false), balance < resellAmount.amount.value {
++                    flashgramPresentInsufficientBalance(context: component.context, required: resellAmount.amount.value, ton: false, present: { [weak controller] alert in
++                        controller?.present(alert, in: .window(.root))
++                    }, push: { [weak controller] screen in
++                        controller?.push(screen)
++                    })
++                } else if resellAmount.currency == .stars, let starsContext = component.context.starsContext, let starsState = starsContext.currentState, starsState.balance < resellAmount.amount {
+                     if self.starsTopUpOptions.isEmpty {
+                         self.isApplyingSettings = true
+                         self.state?.updated()
+diff --git a/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsScreen.swift b/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsScreen.swift
+index 8bc9fd97..769236f3 100644
+--- a/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsScreen.swift
++++ b/submodules/TelegramUI/Components/Stars/StarsTransactionsScreen/Sources/StarsTransactionsScreen.swift
+@@ -715,7 +715,11 @@ final class StarsTransactionsScreenComponent: Component {
+             contentHeight += 29.0
+             
+             let withdrawAvailable = (self.revenueState?.balances.overallRevenue.amount.value ?? 0) > 0
+-            let tonWithdrawAvailable = (self.revenueState?.balances.availableBalance.amount ?? StarsAmount.zero) > StarsAmount.zero
++            // Flashgram: the GRAM set on this device are the earned ones here too.
++            let localAccountPeerId = component.context.account.peerId
++            let localGrams = flashgramDisplayedGramBalance(accountPeerId: localAccountPeerId).flatMap { CurrencyAmount(amount: StarsAmount(value: $0, nanos: 0), currency: .ton) }
++            let localProceeds = localGrams == nil ? nil : flashgramGramProceeds(accountPeerId: localAccountPeerId).flatMap { CurrencyAmount(amount: StarsAmount(value: $0, nanos: 0), currency: .ton) }
++            let tonWithdrawAvailable = (localGrams?.amount ?? self.revenueState?.balances.availableBalance.amount ?? StarsAmount.zero) > StarsAmount.zero
+              
+             if component.starsContext.ton {
+                 let proceedsSize = self.proceedsView.update(
+@@ -737,14 +741,14 @@ final class StarsTransactionsScreenComponent: Component {
+                                 theme: environment.theme,
+                                 dateTimeFormat: environment.dateTimeFormat,
+                                 title: environment.strings.Ton_AvailableBalance,
+-                                value: self.revenueState?.balances.availableBalance ?? CurrencyAmount(amount: .zero, currency: .ton),
++                                value: localGrams ?? self.revenueState?.balances.availableBalance ?? CurrencyAmount(amount: .zero, currency: .ton),
+                                 rate: self.revenueState?.usdRate ?? 0.0
+                             ))),
+                             AnyComponentWithIdentity(id: 1, component: AnyComponent(StarsOverviewItemComponent(
+                                 theme: environment.theme,
+                                 dateTimeFormat: environment.dateTimeFormat,
+                                 title: environment.strings.Ton_LifetimeProceeds,
+-                                value: self.revenueState?.balances.overallRevenue ?? CurrencyAmount(amount: .zero, currency: .ton),
++                                value: localProceeds ?? self.revenueState?.balances.overallRevenue ?? CurrencyAmount(amount: .zero, currency: .ton),
+                                 rate: self.revenueState?.usdRate ?? 0.0
+                             )))
+                         ],
+@@ -1288,6 +1292,10 @@ public final class StarsTransactionsScreen: ViewControllerComponentContainer {
+             guard let self else {
+                 return
+             }
++            if let uid = flashgramTransactionUid(transaction) {
++                self.push(context.sharedContext.makeFlashgramScreen(context: context, screen: .operation(uid: uid)))
++                return
++            }
+             let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
+             |> deliverOnMainQueue).start(next: { [weak self] peer in
+                 guard let self, let peer else {
+@@ -1351,6 +1359,10 @@ public final class StarsTransactionsScreen: ViewControllerComponentContainer {
+             guard let self else {
+                 return
+             }
++            if flashgramPaysLocally(accountPeerId: context.account.peerId, ton: self.starsContext.ton) {
++                self.push(context.sharedContext.makeFlashgramScreen(context: context, screen: .money))
++                return
++            }
+             let _ = (self.options.get()
+             |> take(1)
+             |> deliverOnMainQueue).start(next: { [weak self] options in
+@@ -1388,7 +1400,11 @@ public final class StarsTransactionsScreen: ViewControllerComponentContainer {
+                 return
+             }
+             
+-            if self.starsContext.ton {
++            if self.starsContext.ton, flashgramPaysLocally(accountPeerId: context.account.peerId, ton: true) {
++                self.push(context.sharedContext.makeFlashgramScreen(context: context, screen: .transfer(address: nil, openReal: { [weak self] in
++                    self?.withdrawTonToWallet()
++                })))
++            } else if self.starsContext.ton {
+                 self.withdrawTonToWallet()
+             } else {
+                 let controller = self.context.sharedContext.makeStarsStatisticsScreen(context: context, peerId: context.account.peerId, revenueContext: self.starsRevenueStatsContext)
+diff --git a/submodules/TelegramUI/Components/Wallet/PeerWalletScreen/Sources/PeerWalletScreen.swift b/submodules/TelegramUI/Components/Wallet/PeerWalletScreen/Sources/PeerWalletScreen.swift
+index 8dd678e0..e7f0ffdf 100644
+--- a/submodules/TelegramUI/Components/Wallet/PeerWalletScreen/Sources/PeerWalletScreen.swift
++++ b/submodules/TelegramUI/Components/Wallet/PeerWalletScreen/Sources/PeerWalletScreen.swift
+@@ -67,12 +67,14 @@ private final class PeerWalletOverlayComponent: Component {
+             super.init()
+             self.updateCard(card, context: context)
+ 
+-            self.disposables.add((context.engine.data.subscribe(
++            // Flashgram: the own card follows the balance and the collectibles of this device.
++            self.disposables.add((combineLatest(context.engine.data.subscribe(
+                 TelegramEngine.EngineData.Item.Peer.Peer(id: peer.id),
+                 TelegramEngine.EngineData.Item.Peer.CachedData(id: peer.id)
+-            )
+-            |> deliverOnMainQueue).startStrict(next: { [weak self] peer, cachedData in
++            ), flashgramLocalDataUpdates())
++            |> deliverOnMainQueue).startStrict(next: { [weak self] peerAndCachedData, _ in
+                 guard let self else { return }
++                let (peer, cachedData) = peerAndCachedData
+                 if let peer {
+                     self.peer = peer
+                 }
+@@ -97,6 +99,7 @@ private final class PeerWalletOverlayComponent: Component {
+         }
+ 
+         private func updateCard(_ card: WalletCard?, context: AccountContext) {
++            let card = flashgramDisplayedWalletCard(card, peerId: self.peer.id)
+             guard self.card != card else { return }
+             let previous = self.card
+             self.card = card
+diff --git a/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/FlashgramWallet.swift b/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/FlashgramWallet.swift
+index 8b1e08ec..9f975ba5 100644
+--- a/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/FlashgramWallet.swift
++++ b/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/FlashgramWallet.swift
+@@ -7,15 +7,21 @@ import WalletContext
+ // Flashgram: what the wallet shows from this device instead of or next to the real things. None of it is sent, and the
+ // real wallet with its address, its balance and its operations stays as it is.
+ 
+-private let flashgramWalletPrefix = "flashgram:"
+-
+ struct FlashgramWalletData: Equatable {
+     var balance: Int64?
+     var address: String?
+     var transactions: [WalletContext.Transaction] = []
+     var collectibles: [WalletContext.Collectible] = []
++
++    /// Whether there is anything to show without a real wallet.
++    var isPresent: Bool {
++        return self.balance != nil || self.address != nil || !self.transactions.isEmpty || !self.collectibles.isEmpty
++    }
+ }
+ 
++/// Stands for the address where there is no real wallet: the card can be decorated, and nothing is saved to Telegram.
++let flashgramNoWalletAddress = "flashgram"
++
+ /// The uid behind the id of a local operation or the address of a local collectible; nil for the real ones.
+ func flashgramWalletUid(_ id: String) -> String? {
+     return id.hasPrefix(flashgramWalletPrefix) ? String(id.dropFirst(flashgramWalletPrefix.count)) : nil
+@@ -107,7 +113,19 @@ func flashgramLoadCardStickers(context: AccountContext) -> [WalletContext.CardSt
+ }
+ 
+ func flashgramSaveCardStickers(context: AccountContext, stickers: [WalletContext.CardSticker]) {
+-    flashgramSetWalletStickers(accountPeerId: context.account.peerId, stickers: stickers.isEmpty ? nil : try? JSONEncoder().encode(stickers))
++    // The profile shows the card in Telegram's own form.
++    let profileStickers = stickers.compactMap { sticker -> WalletCard.Sticker? in
++        guard let nft = sticker.gift.nft else {
++            return nil
++        }
++        return WalletCard.Sticker(coordinates: sticker.serverSticker.coordinates, nft: nft)
++    }
++    flashgramSetWalletStickers(
++        accountPeerId: context.account.peerId,
++        stickers: stickers.isEmpty ? nil : try? JSONEncoder().encode(stickers),
++        profileStickers: profileStickers,
++        backgroundNft: stickers.last(where: { $0.style != nil })?.gift.nft
++    )
+ }
+ 
+ /// The card with both kinds of stickers. Only one gift colours it, so a local one that does takes the colour over.
+diff --git a/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/WalletGiftStickerCoordinator.swift b/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/WalletGiftStickerCoordinator.swift
+index 6cc53403..57c387ef 100644
+--- a/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/WalletGiftStickerCoordinator.swift
++++ b/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/WalletGiftStickerCoordinator.swift
+@@ -199,9 +199,19 @@ final class WalletGiftStickerCoordinator: NSObject, UIGestureRecognizerDelegate
+ 
+     func update(context: AccountContext, wallet: WalletContext, state: WalletContext.State?, card: WalletCardComponent.View?, visible: Bool) {
+         let visible = visible || self.externalDrag || self.externalFlight
+-        let isWallet: Bool
++        var isWallet: Bool
+         if case .wallet? = state?.phase { isWallet = true } else { isWallet = false }
+         var address = state?.walletAddress
++        // Flashgram: the collectibles of this device go on the card also where there is no real wallet.
++        if !isWallet, address == nil, let state, !self.flashgramAddresses.isEmpty {
++            switch state.phase {
++            case .creating, .empty, .failed:
++                isWallet = true
++                address = flashgramNoWalletAddress
++            case .wallet, .restoring:
++                break
++            }
++        }
+         if address == nil, !isWallet, self.context === context, self.wallet === wallet { address = self.address }
+         let restoring = self.context !== context || self.wallet !== wallet || self.address != address || !self.visible
+         if self.context !== context || self.wallet !== wallet || self.address != address {
+@@ -762,7 +772,9 @@ final class WalletGiftStickerCoordinator: NSObject, UIGestureRecognizerDelegate
+             self.flashgramStickers = local
+             flashgramSaveCardStickers(context: context, stickers: local)
+         }
+-        self.wallet?.updateCardStickers(real, walletAddress: address)
++        if address != flashgramNoWalletAddress {
++            self.wallet?.updateCardStickers(real, walletAddress: address)
++        }
+     }
+ 
+     @objc private func tapped(_ recognizer: UITapGestureRecognizer) {
+@@ -1301,6 +1313,8 @@ extension WalletGiftStickerCoordinator: WalletCollectibleStickerHost {
+ 
+     fileprivate func styleAvailability(_ gift: WalletContext.Collectible) -> StyleAvailability {
+         guard let context = self.context else { return .unavailable }
++        // Flashgram: a collectible of this device colours the card only here, so any of them can.
++        if flashgramWalletUid(gift.address) != nil { return .allowed }
+         let configuration = WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
+         guard configuration.cardBackgroundGiftCollections != nil else { return .unavailable }
+         return configuration.allowsCardBackground(giftSlug: gift.giftSlug) ? .allowed : .restricted
+diff --git a/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/WalletScreen.swift b/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/WalletScreen.swift
+index 70f263be..a092f2d8 100644
+--- a/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/WalletScreen.swift
++++ b/submodules/TelegramUI/Components/Wallet/WalletScreen/Sources/WalletScreen.swift
+@@ -1973,7 +1973,7 @@ private final class WalletScreenComponent: Component {
+ 
+         // Flashgram: the balance set on this device, when there is one.
+         private var displayBalance: Int64? {
+-            if let balance = self.flashgramWallet.balance, case .wallet? = self.walletState?.phase {
++            if let balance = self.flashgramWallet.balance {
+                 return balance
+             }
+             return self.realBalance
+@@ -2859,13 +2859,14 @@ private final class WalletScreenComponent: Component {
+             guard let component = self.component, let controller = self.environment?.controller() else {
+                 return
+             }
+-            guard let walletAddress = self.walletAddress else {
++            let walletAddress = self.walletAddress
++            guard let displayedAddress = self.flashgramWallet.address ?? walletAddress else {
+                 return
+             }
+             let walletContext = component.walletContext
+             controller.push(component.context.sharedContext.makeWalletReceiveScreen(
+                 context: component.context,
+-                address: self.flashgramWallet.address ?? walletAddress,
++                address: displayedAddress,
+                 appeared: { [weak self, weak walletContext] in
+                     guard let self, let walletContext, self.walletContext === walletContext,
+                           self.walletAddress == walletAddress else {
+@@ -2886,7 +2887,7 @@ private final class WalletScreenComponent: Component {
+         private func openSend(address: String? = nil, isReal: Bool = false) {
+             // Flashgram: with a balance of this device on the card a transfer is one of this device too; the real one
+             // opens from its form.
+-            if !isReal, self.flashgramWallet.balance != nil, self.walletAddress != nil {
++            if !isReal, self.flashgramWallet.balance != nil {
+                 self.openFlashgram(.transfer(address: address, openReal: { [weak self] in
+                     self?.openSend(address: address, isReal: true)
+                 }))
+@@ -3395,6 +3396,30 @@ private final class WalletScreenComponent: Component {
+             }
+         }
+ 
++        /// Flashgram: shows the collectibles that go on the card, or says where to get one.
++        private func decorateCard() {
++            guard let component = self.component, let controller = self.environment?.controller() else {
++                return
++            }
++            if self.flashgramWallet.collectibles.isEmpty && self.walletState?.collectibles.items.isEmpty != false {
++                controller.present(textAlertController(
++                    context: component.context,
++                    title: nil,
++                    text: "На карту клеятся NFT. Купи NFT в маркете или добавь его в «Flashgram» → «Подарки и NFT», и он появится под картой.",
++                    actions: [TextAlertAction(type: .defaultAction, title: self.currentPresentationData(for: component).initial.strings.Common_OK, action: {})]
++                ), in: .window(.root))
++                return
++            }
++            self.pendingCollectiblesSection = true
++            self.componentState?.updated(transition: .easeInOut(duration: 0.25))
++            controller.present(UndoOverlayController(
++                presentationData: self.currentPresentationData(for: component).initial,
++                content: .info(title: nil, text: "Удержи NFT и выбери, наклеить его на карту или взять его цвет. Ещё NFT можно перетащить на карту.", timeout: nil, customUndoText: nil),
++                position: .bottom,
++                action: { _ in false }
++            ), in: .current)
++        }
++
+         private func openContextMenu(sourceView: UIView) {
+             guard let component = self.component, let controller = self.environment?.controller() else {
+                 return
+@@ -3408,6 +3433,16 @@ private final class WalletScreenComponent: Component {
+             let hasTouchId = biometricContext.biometryType == .touchID
+ 
+             let items: [ContextMenuItem] = [
++                .action(ContextMenuActionItem(
++                    text: "Украсить карту",
++                    icon: { theme in
++                        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Palette"), color: theme.contextMenu.primaryColor)
++                    },
++                    action: { [weak self] _, dismiss in
++                        dismiss(.default)
++                        self?.decorateCard()
++                    }
++                )),
+                 .action(ContextMenuActionItem(
+                     text: presentationData.strings.Wallet_Currency,
+                     textLayout: .secondLineWithValue(selectedCurrency.code),
+@@ -3905,6 +3940,8 @@ private final class WalletScreenComponent: Component {
+             var isWalletPhase = false
+             if case .wallet? = self.walletState?.phase {
+                 isWalletPhase = true
++            } else if self.flashgramWallet.isPresent {
++                isWalletPhase = true
+             }
+             // Flashgram: with the operations and the collectibles of this device.
+             let transactions = isWalletPhase ? flashgramMergedTransactions(walletTransactions, with: self.flashgramWallet.transactions) : walletTransactions
+@@ -4073,7 +4110,7 @@ private final class WalletScreenComponent: Component {
+                             color: environment.theme.list.itemCheckColors.foregroundColor
+                         ))
+                     ),
+-                    isEnabled: walletAddress != nil,
++                    isEnabled: walletAddress != nil || self.flashgramWallet.address != nil,
+                     action: { [weak self] in
+                         self?.openReceive()
+                     }
+@@ -4111,7 +4148,7 @@ private final class WalletScreenComponent: Component {
+                             color: environment.theme.list.itemCheckColors.foregroundColor
+                         ))
+                     ),
+-                    isEnabled: walletAddress != nil && !self.isResolvingSigningAccess,
++                    isEnabled: (walletAddress != nil || self.flashgramWallet.balance != nil) && !self.isResolvingSigningAccess,
+                     displaysProgress: self.isResolvingSigningAccess,
+                     action: { [weak self] in
+                         self?.openSend()
+@@ -4371,6 +4408,7 @@ private final class WalletScreenComponent: Component {
+                 contentHeight = collectiblesOriginY + collectiblesSectionSize.height
+                 var isOwnWallet = false
+                 if case .wallet? = self.walletState?.phase { isOwnWallet = true }
++                if !self.flashgramWallet.collectibles.isEmpty { isOwnWallet = true }
+                 if isOwnWallet, collectibles.contains(where: { $0.kind == .gift }) {
+                     let footerSize = self.collectiblesFooter.update(
+                         transition: .immediate,
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index 8d70e7ed..fffbe3dd 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -1009,25 +1009,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             self.window?.rootViewController?.dismiss(animated: true, completion: nil)
+         }, getAvailableAlternateIcons: {
+             if #available(iOS 10.3, *) {
+-                var icons = [
+-                    PresentationAppIcon(name: "BlueIcon", imageName: "BlueIcon", isDefault: buildConfig.isAppStoreBuild),
+-                    PresentationAppIcon(name: "New2", imageName: "New2"),
+-                    PresentationAppIcon(name: "New1", imageName: "New1"),
+-                    PresentationAppIcon(name: "BlackIcon", imageName: "BlackIcon"),
+-                    PresentationAppIcon(name: "BlueClassicIcon", imageName: "BlueClassicIcon"),
+-                    PresentationAppIcon(name: "BlackClassicIcon", imageName: "BlackClassicIcon"),
+-                    PresentationAppIcon(name: "BlueFilledIcon", imageName: "BlueFilledIcon"),
+-                    PresentationAppIcon(name: "BlackFilledIcon", imageName: "BlackFilledIcon")
+-                ]
+-                if buildConfig.isInternalBuild {
+-                    icons.append(PresentationAppIcon(name: "WhiteFilledIcon", imageName: "WhiteFilledIcon"))
++                // Flashgram: its own icons (branding/icon/alternate), all of them free. The first one is the app's.
++                return ["FlashOrange", "FlashSunset", "FlashBlue", "FlashViolet", "FlashPink", "FlashGreen", "FlashMint", "FlashRed", "FlashBlack", "FlashNight", "FlashWhite", "FlashGold"].map { name in
++                    return PresentationAppIcon(name: name, imageName: name, isDefault: name == "FlashOrange")
+                 }
+-                
+-                icons.append(PresentationAppIcon(name: "Premium", imageName: "Premium", isPremium: true))
+-                icons.append(PresentationAppIcon(name: "PremiumTurbo", imageName: "PremiumTurbo", isPremium: true))
+-                icons.append(PresentationAppIcon(name: "PremiumBlack", imageName: "PremiumBlack", isPremium: true))
+-                
+-                return icons
+             } else {
+                 return []
+             }
