@@ -12,5 +12,5 @@ echo "== Flashgram screens"
 swiftc -swift-version 5 -typecheck -module-name ChatListUI -I out real/*.swift 2>&1 | grep -E "error|warning" | sort -u | head -80
 [ "${PIPESTATUS[0]}" = 0 ] || rc=1
 echo "== warnings in TelegramCore"; swiftc -swift-version 5 -typecheck -module-name TelegramCore -I out TelegramCore/*.swift 2>&1 | grep -E "warning|error" | grep FlashgramLocal | sort -u
-echo "== canary, must fail"; swiftc -swift-version 5 -typecheck -I out canary/c.swift 2>&1 | grep -E "error|warning" | sort -u; echo "RESULT rc=$rc"
+echo "== canary, must fail"; swiftc -swift-version 5 -typecheck -I out canary/c.swift 2>&1 | grep -E "error|warning" | sort -u; swiftc -typecheck canary/w.swift 2>&1 | grep warning | sort -u; echo "RESULT rc=$rc"
 exit $rc
