@@ -78,6 +78,10 @@ def main():
     size = sum(os.path.getsize(p) for p in paths if os.path.exists(p))
     print('scrub_cache: {} files kept ({:.1f} GB), {} with the API hash removed, {} unused removed'.format(
         len(paths) - removed, size / 1e9, removed, unused))
+    # The newest cache is the one the next build gets, so that of a build which failed at once must not take its place.
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            output.write('worth_saving={}\n'.format('true' if size > 300e6 else 'false'))
 
 
 if __name__ == '__main__':

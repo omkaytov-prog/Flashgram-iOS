@@ -222,7 +222,7 @@ jobs:
           python3 flashgram/scripts/scrub_cache.py --cache /Users/Shared/bazel-disk-cache $UNUSED
 
       - name: Save the compile cache
-        if: always() && steps.clean.outcome == 'success'
+        if: always() && steps.clean.outcome == 'success' && steps.clean.outputs.worth_saving == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
