@@ -221,6 +221,12 @@ final class FlashgramMenuHost {
         |> deliverOnMainQueue).start(next: next))
     }
 
+    /// For changes of several steps: they go on to the end even when the screen is closed.
+    func finish<T>(_ signal: Signal<T, NoError>, next: @escaping (T) -> Void) {
+        let _ = (signal
+        |> deliverOnMainQueue).start(next: next)
+    }
+
     func push(_ controller: ViewController) {
         (self.controller?.navigationController as? NavigationController)?.pushViewController(controller)
     }

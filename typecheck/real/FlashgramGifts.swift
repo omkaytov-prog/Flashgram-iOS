@@ -513,7 +513,7 @@ func flashgramGiftFormController(context: AccountContext, owner: EnginePeer?) ->
             if deliveries.isEmpty {
                 finish()
             } else {
-                host?.run(combineLatest(deliveries) |> take(1), next: { _ in
+                host?.finish(combineLatest(deliveries) |> take(1), next: { _ in
                     finish()
                 })
             }
@@ -914,7 +914,7 @@ private func flashgramTransferGifts(context: AccountContext, host: FlashgramMenu
             let deliveries = gifts.map { gift in
                 return flashgramDeliverGift(account: context.account, delivery: FlashgramGiftDelivery(operationId: operationId, accountPeerId: accountPeerId, gift: flashgramGift(gift.gift, ownedBy: .peerId(recipient.id)), senderPeerId: owner.id, recipientPeerId: recipient.id, text: nil, date: flashgramNow(), title: title))
             }
-            host?.run(combineLatest(deliveries) |> take(1), next: { _ in
+            host?.finish(combineLatest(deliveries) |> take(1), next: { _ in
                 completion()
                 host?.message("Готово. Передача видна только на этом устройстве, её можно отменить в «Истории операций».")
             })
@@ -940,6 +940,8 @@ private func flashgramTransferGifts(context: AccountContext, host: FlashgramMenu
 func flashgramGiftController(context: AccountContext, uid: String) -> ViewController {
     let accountPeerId = context.account.peerId
     let peers = Atomic<[EnginePeer.Id: EnginePeer]>(value: [:])
+    // Each profile is asked for once; one that is not on this device would be asked for on every change.
+    let asked = Atomic<Set<EnginePeer.Id>>(value: [])
 
     return flashgramMenuController(context: context, title: "Подарок", rows: { host, rows in
         guard let gift = flashgramProfileGift(uid: uid) else {
@@ -949,9 +951,12 @@ func flashgramGiftController(context: AccountContext, uid: String) -> ViewContro
         let ownerPeerId = EnginePeer.Id(gift.ownerId)
         let senderPeerId = gift.senderId.flatMap { EnginePeer.Id($0) }
         let known = peers.with { $0 }
-        let missing = [ownerPeerId, senderPeerId].compactMap { $0 }.filter { known[$0] == nil }
+        let missing = [ownerPeerId, senderPeerId].compactMap { $0 }.filter { peerId in
+            return known[peerId] == nil && !asked.with({ $0.contains(peerId) })
+        }
         if !missing.isEmpty {
-            host.run(combineLatest(missing.map { context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: $0)) }) |> take(1), next: { [weak host] loaded in
+            let _ = asked.modify { $0.union(missing) }
+            host.finish(combineLatest(missing.map { context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: $0)) }) |> take(1), next: { [weak host] loaded in
                 let found = loaded.compactMap { $0 }
                 let _ = peers.modify { peers in
                     var peers = peers
@@ -960,10 +965,7 @@ func flashgramGiftController(context: AccountContext, uid: String) -> ViewContro
                     }
                     return peers
                 }
-                // Asked again only when something was found, or this would never end.
-                if !found.isEmpty {
-                    host?.refresh()
-                }
+                host?.refresh()
             })
         }
         let update: (@escaping (inout FlashgramProfileGift) -> Void) -> Void = { f in
@@ -1148,7 +1150,14 @@ func flashgramRealGiftsController(context: AccountContext) -> ViewController {
             }), next: { [weak host] result in
                 host?.setStatus("")
                 change {
-                    $0.gifts = result.gifts.filter { flashgramGiftKey($0) != nil }
+                    // The list can move between two of its pages, and then a gift comes twice.
+                    var keys = Set<String>()
+                    $0.gifts = result.gifts.filter { gift in
+                        guard let key = flashgramGiftKey(gift) else {
+                            return false
+                        }
+                        return keys.insert(key).inserted
+                    }
                     $0.problem = result.problem
                     $0.selection = []
                 }
@@ -1257,7 +1266,7 @@ private func flashgramTransferCopies(context: AccountContext, host: FlashgramMen
             let deliveries = gifts.map { gift in
                 return flashgramDeliverGift(account: context.account, delivery: FlashgramGiftDelivery(operationId: operationId, accountPeerId: accountPeerId, gift: flashgramGift(gift.gift, ownedBy: .peerId(recipient.id)), senderPeerId: accountPeerId, recipientPeerId: recipient.id, text: nil, date: flashgramNow(), title: title))
             }
-            host?.run(combineLatest(deliveries) |> take(1), next: { _ in
+            host?.finish(combineLatest(deliveries) |> take(1), next: { _ in
                 completion()
                 host?.message("Готово. Отменить можно в «Истории операций», тогда оригиналы снова появятся.")
             })
@@ -1283,7 +1292,7 @@ func flashgramCraft(context: AccountContext, host: FlashgramMenuHost) {
                 flashgramEnableLocalGifts()
                 // From the account to itself: the card goes to Saved Messages, the gift to the profile.
                 let delivery = FlashgramGiftDelivery(operationId: UUID().uuidString, accountPeerId: accountPeerId, gift: .unique(unique), senderPeerId: accountPeerId, recipientPeerId: accountPeerId, text: text, date: flashgramNow(), title: "Крафт: \(flashgramGiftTitle(.unique(unique)))")
-                host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
+                host?.finish(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
                     host?.message("Готово! \(flashgramGiftTitle(.unique(unique))) добавлен в Избранное и в твой профиль.")
                 })
             }))
@@ -1364,7 +1373,7 @@ private func flashgramAddScheduledRow(context: AccountContext, host: FlashgramMe
                 flashgramRemoveScheduledGift(uid: uid)
                 var delivery = item
                 delivery.date = flashgramNow()
-                host?.run(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
+                host?.finish(flashgramDeliverGift(account: context.account, delivery: delivery), next: { _ in
                     host?.message("Готово.")
                 })
             }),
@@ -1492,7 +1501,7 @@ private func flashgramGiftOperationController(context: AccountContext, uid: Stri
             let recipientPeerId = EnginePeer.Id(first.ownerId)
             let senderPeerId = first.senderId.flatMap { EnginePeer.Id($0) }
             let apply: (EnginePeer.Id?, EnginePeer.Id, Int32, String?) -> Void = { [weak host] sender, recipient, date, text in
-                host?.run(flashgramChangeGifts(account: context.account, operation: operation, senderPeerId: sender, recipientPeerId: recipient, date: date, text: text), next: { _ in
+                host?.finish(flashgramChangeGifts(account: context.account, operation: operation, senderPeerId: sender, recipientPeerId: recipient, date: date, text: text), next: { _ in
                     host?.refresh()
                 })
             }
@@ -1540,7 +1549,7 @@ private func flashgramGiftOperationController(context: AccountContext, uid: Stri
                 return
             }
             host?.confirm("Отменить эту операцию? Её подарки и карточки исчезнут, использованные подарки и списания вернутся.", "Отменить операцию", {
-                host?.run(flashgramUndoOperation(account: context.account, operation: operation), next: { _ in
+                host?.finish(flashgramUndoOperation(account: context.account, operation: operation), next: { _ in
                     context.starsContext?.load(force: true)
                     context.tonContext?.load(force: true)
                     host?.close()

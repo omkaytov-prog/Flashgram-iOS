@@ -21,10 +21,11 @@ private func flashgramUpdateProfile(_ peer: EnginePeer, _ f: @escaping (inout Fl
 // MARK: - Prices
 
 /// "100 TON", "350 USDT" or both. One of them gives the other by the rate; nil when it is not a price, or when the
-/// other sum is needed and there is no rate.
+/// other sum is needed and there is no rate, or when it is over a billion.
 func flashgramParsePrice(_ text: String, rate: Double?) -> (nanoGram: Int64, usdCents: Int64)? {
     var nanoGram: Int64?
     var usdCents: Int64?
+    let limit: Int64 = 1_000_000_000
     let words = flashgramWords(text.lowercased().replacingOccurrences(of: ",", with: "."))
     var index = 0
     while index < words.count {
@@ -37,9 +38,15 @@ func flashgramParsePrice(_ text: String, rate: Double?) -> (nanoGram: Int64, usd
             guard nanoGram == nil else {
                 return nil
             }
+            guard amount <= limit * 1_000_000_000 else {
+                return nil
+            }
             nanoGram = amount
         case "usdt", "usd", "$":
             guard usdCents == nil else {
+                return nil
+            }
+            guard amount <= limit * 1_000_000_000 else {
                 return nil
             }
             usdCents = amount / 10_000_000
@@ -55,9 +62,11 @@ func flashgramParsePrice(_ text: String, rate: Double?) -> (nanoGram: Int64, usd
         return nil
     }
     if let nanoGram {
-        return (nanoGram: nanoGram, usdCents: Int64(Double(nanoGram) / 10_000_000.0 * rate))
+        let value = Double(nanoGram) / 10_000_000.0 * rate
+        return value <= Double(limit * 100) ? (nanoGram: nanoGram, usdCents: Int64(value)) : nil
     } else if let usdCents {
-        return (nanoGram: Int64(Double(usdCents) * 10_000_000.0 / rate), usdCents: usdCents)
+        let value = Double(usdCents) * 10_000_000.0 / rate
+        return value <= Double(limit * 1_000_000_000) ? (nanoGram: Int64(value), usdCents: usdCents) : nil
     }
     return nil
 }
@@ -237,10 +246,10 @@ func flashgramUsernamesController(context: AccountContext, peer: EnginePeer) -> 
                 rows.button("order", "Изменить порядок…", { [weak host] in
                     host?.push(flashgramMenuController(context: context, title: "Порядок юзернеймов", rows: { host, rows in
                         rows.header("Порядок")
-                        rows.movable(host, (flashgramLocalProfile(peer.id)?.usernames ?? []).map { (id: $0, title: "@\($0)") }, moved: { usernames in
-                            flashgramUpdateProfile(peer, { $0.usernames = usernames })
-                        }, removed: { username in
-                            flashgramRemoveUsername(peer, username)
+                        rows.movable(host, (flashgramLocalProfile(peer.id)?.usernames ?? []).map { (id: "@\($0)", title: "@\($0)") }, moved: { ids in
+                            flashgramUpdateProfile(peer, { $0.usernames = ids.map { String($0.dropFirst()) } })
+                        }, removed: { id in
+                            flashgramRemoveUsername(peer, String(id.dropFirst()))
                         })
                         rows.text("footer", "Перетаскивай за полоски справа.")
                     }))
@@ -320,12 +329,12 @@ func flashgramRatingController(context: AccountContext, peer: EnginePeer) -> Vie
                         })
                         return nil
                     }
-                    var words = flashgramWords(text)
-                    let pointsText = words.removeFirst()
+                    let words = flashgramWords(text)
+                    let pointsText = words.first ?? ""
                     guard let points = Int64(pointsText.hasPrefix("+") ? String(pointsText.dropFirst()) : pointsText), points > 0, current + points <= limit else {
                         return "Начни с числа баллов больше нуля, например 500 2д."
                     }
-                    let when = words.joined(separator: " ")
+                    let when = words.dropFirst().joined(separator: " ")
                     guard let date = flashgramParseDate(when) ?? flashgramParseInterval(when).flatMap({ flashgramNow() + $0 }), date >= flashgramNow() + 59 else {
                         return "Укажи срок от одной минуты: 10м, 2ч, 3д или дату."
                     }

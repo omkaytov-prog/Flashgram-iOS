@@ -419,7 +419,7 @@ func flashgramOperationController(context: AccountContext, uid: String) -> ViewC
 
         rows.header("Действия")
         rows.destructive("undo", "Отменить и вернуть сумму", { [weak host] in
-            host?.run(flashgramUndoOperation(account: context.account, operation: operation), next: { _ in
+            host?.finish(flashgramUndoOperation(account: context.account, operation: operation), next: { _ in
                 flashgramReloadBalance(context: context, ton: ton)
                 host?.close()
             })
