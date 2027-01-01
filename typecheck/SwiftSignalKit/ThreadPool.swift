@@ -58,14 +58,14 @@ public func ==(lhs: ThreadPoolQueue, rhs: ThreadPoolQueue) -> Bool {
     return lhs === rhs
 }
 
-@objc public final class ThreadPool: NSObject {
+public final class ThreadPool: NSObject {
     private var threads: [Thread] = []
     private var queues: [ThreadPoolQueue] = []
     private var takenQueues: [ThreadPoolQueue] = []
     private var mutex: pthread_mutex_t
     private var condition: pthread_cond_t
     
-    @objc class func threadEntryPoint(_ threadPool: ThreadPool) {
+    class func threadEntryPoint(_ threadPool: ThreadPool) {
         var queue: ThreadPoolQueue!
         
         while (true) {
@@ -125,7 +125,7 @@ public func ==(lhs: ThreadPoolQueue, rhs: ThreadPoolQueue) -> Bool {
         super.init()
         
         for _ in 0 ..< threadCount {
-            let thread = Thread(target: ThreadPool.self, selector: #selector(ThreadPool.threadEntryPoint(_:)), object: self)
+            let thread = Thread(target: ThreadPool.self, selector: Selector("x")), object: self)
             thread.threadPriority = threadPriority
             self.threads.append(thread)
             thread.start()
