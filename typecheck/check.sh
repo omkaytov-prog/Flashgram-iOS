@@ -7,7 +7,7 @@ m UIKit UIKit/*.swift
 m SwiftSignalKit SwiftSignalKit/*.swift
 m Postbox Postbox/*.swift
 m TelegramCore TelegramCore/*.swift
-for x in LocalizedPeerData Display TelegramPresentationData AccountContext ItemListUI PresentationDataUtils PromptUI WalletContext QrCodeUI; do m $x UI/$x.swift; done
+for x in LocalizedPeerData Display TelegramPresentationData AccountContext ItemListUI PresentationDataUtils PromptUI WalletContext QrCodeUI; do e=""; [ -d extra/$x ] && e="extra/$x/*.swift"; m $x UI/$x.swift $e; done
 echo "== Flashgram screens"
 swiftc -swift-version 5 -typecheck -module-name ChatListUI -I out real/*.swift 2>&1 | grep -E "error|warning" | sort -u | head -80
 [ "${PIPESTATUS[0]}" = 0 ] || rc=1

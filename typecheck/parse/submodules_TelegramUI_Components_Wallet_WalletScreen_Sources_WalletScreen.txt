@@ -1973,7 +1973,7 @@ private final class WalletScreenComponent: Component {
 
         // Flashgram: the balance set on this device, when there is one.
         private var displayBalance: Int64? {
-            if let balance = self.flashgramWallet.balance, case .wallet? = self.walletState?.phase {
+            if let balance = self.flashgramWallet.balance {
                 return balance
             }
             return self.realBalance
@@ -2859,13 +2859,14 @@ private final class WalletScreenComponent: Component {
             guard let component = self.component, let controller = self.environment?.controller() else {
                 return
             }
-            guard let walletAddress = self.walletAddress else {
+            let walletAddress = self.walletAddress
+            guard let displayedAddress = self.flashgramWallet.address ?? walletAddress else {
                 return
             }
             let walletContext = component.walletContext
             controller.push(component.context.sharedContext.makeWalletReceiveScreen(
                 context: component.context,
-                address: self.flashgramWallet.address ?? walletAddress,
+                address: displayedAddress,
                 appeared: { [weak self, weak walletContext] in
                     guard let self, let walletContext, self.walletContext === walletContext,
                           self.walletAddress == walletAddress else {
@@ -2886,7 +2887,7 @@ private final class WalletScreenComponent: Component {
         private func openSend(address: String? = nil, isReal: Bool = false) {
             // Flashgram: with a balance of this device on the card a transfer is one of this device too; the real one
             // opens from its form.
-            if !isReal, self.flashgramWallet.balance != nil, self.walletAddress != nil {
+            if !isReal, self.flashgramWallet.balance != nil {
                 self.openFlashgram(.transfer(address: address, openReal: { [weak self] in
                     self?.openSend(address: address, isReal: true)
                 }))
@@ -3395,6 +3396,30 @@ private final class WalletScreenComponent: Component {
             }
         }
 
+        /// Flashgram: shows the collectibles that go on the card, or says where to get one.
+        private func decorateCard() {
+            guard let component = self.component, let controller = self.environment?.controller() else {
+                return
+            }
+            if self.flashgramWallet.collectibles.isEmpty && self.walletState?.collectibles.items.isEmpty != false {
+                controller.present(textAlertController(
+                    context: component.context,
+                    title: nil,
+                    text: "На карту клеятся NFT. Купи NFT в маркете или добавь его в «Flashgram» → «Подарки и NFT», и он появится под картой.",
+                    actions: [TextAlertAction(type: .defaultAction, title: self.currentPresentationData(for: component).initial.strings.Common_OK, action: {})]
+                ), in: .window(.root))
+                return
+            }
+            self.pendingCollectiblesSection = true
+            self.componentState?.updated(transition: .easeInOut(duration: 0.25))
+            controller.present(UndoOverlayController(
+                presentationData: self.currentPresentationData(for: component).initial,
+                content: .info(title: nil, text: "Удержи NFT и выбери, наклеить его на карту или взять его цвет. Ещё NFT можно перетащить на карту.", timeout: nil, customUndoText: nil),
+                position: .bottom,
+                action: { _ in false }
+            ), in: .current)
+        }
+
         private func openContextMenu(sourceView: UIView) {
             guard let component = self.component, let controller = self.environment?.controller() else {
                 return
@@ -3408,6 +3433,16 @@ private final class WalletScreenComponent: Component {
             let hasTouchId = biometricContext.biometryType == .touchID
 
             let items: [ContextMenuItem] = [
+                .action(ContextMenuActionItem(
+                    text: "Украсить карту",
+                    icon: { theme in
+                        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Palette"), color: theme.contextMenu.primaryColor)
+                    },
+                    action: { [weak self] _, dismiss in
+                        dismiss(.default)
+                        self?.decorateCard()
+                    }
+                )),
                 .action(ContextMenuActionItem(
                     text: presentationData.strings.Wallet_Currency,
                     textLayout: .secondLineWithValue(selectedCurrency.code),
@@ -3905,6 +3940,8 @@ private final class WalletScreenComponent: Component {
             var isWalletPhase = false
             if case .wallet? = self.walletState?.phase {
                 isWalletPhase = true
+            } else if self.flashgramWallet.isPresent {
+                isWalletPhase = true
             }
             // Flashgram: with the operations and the collectibles of this device.
             let transactions = isWalletPhase ? flashgramMergedTransactions(walletTransactions, with: self.flashgramWallet.transactions) : walletTransactions
@@ -4073,7 +4110,7 @@ private final class WalletScreenComponent: Component {
                             color: environment.theme.list.itemCheckColors.foregroundColor
                         ))
                     ),
-                    isEnabled: walletAddress != nil,
+                    isEnabled: walletAddress != nil || self.flashgramWallet.address != nil,
                     action: { [weak self] in
                         self?.openReceive()
                     }
@@ -4111,7 +4148,7 @@ private final class WalletScreenComponent: Component {
                             color: environment.theme.list.itemCheckColors.foregroundColor
                         ))
                     ),
-                    isEnabled: walletAddress != nil && !self.isResolvingSigningAccess,
+                    isEnabled: (walletAddress != nil || self.flashgramWallet.balance != nil) && !self.isResolvingSigningAccess,
                     displaysProgress: self.isResolvingSigningAccess,
                     action: { [weak self] in
                         self?.openSend()
@@ -4371,6 +4408,7 @@ private final class WalletScreenComponent: Component {
                 contentHeight = collectiblesOriginY + collectiblesSectionSize.height
                 var isOwnWallet = false
                 if case .wallet? = self.walletState?.phase { isOwnWallet = true }
+                if !self.flashgramWallet.collectibles.isEmpty { isOwnWallet = true }
                 if isOwnWallet, collectibles.contains(where: { $0.kind == .gift }) {
                     let footerSize = self.collectiblesFooter.update(
                         transition: .immediate,

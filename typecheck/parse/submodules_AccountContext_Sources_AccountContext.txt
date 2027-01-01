@@ -1561,6 +1561,9 @@ public enum FlashgramScreen {
     case transfer(address: String?, openReal: (() -> Void)?)
     case operation(uid: String)
     case gift(uid: String)
+    /// The balances of this device.
+    case money
+    case craft
 }
 
 /// Flashgram: what the card of a gift of this device leaves to Flashgram's own dialogs.

@@ -17,3 +17,5 @@ public final class ActionSheetItemGroup { public init(items: [ActionSheetItem], 
 open class ActionSheetController: ViewController { public func dismissAnimated() {}; public func setItemGroups(_ groups: [ActionSheetItemGroup]) {} }
 public enum TextAlertActionType { case genericAction; case defaultAction; case destructiveAction; case defaultDestructiveAction }
 public struct TextAlertAction { public init(type: TextAlertActionType, title: String, action: @escaping () -> Void) {} }
+
+public enum TextAlertContentActionLayout { case horizontal; case vertical }

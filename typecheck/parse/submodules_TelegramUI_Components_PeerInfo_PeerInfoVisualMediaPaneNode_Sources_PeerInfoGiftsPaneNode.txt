@@ -1021,6 +1021,12 @@ public final class PeerInfoGiftsPaneNode: ASDisplayNode, PeerInfoPaneNode, PeerI
                 }
                 self.parentController?.push(self.context.sharedContext.makeFlashgramScreen(context: self.context, screen: .gift(uid: uid)))
             }),
+            item("Крафт…", "Chat/Context Menu/Customize", false, { [weak self] in
+                guard let self else {
+                    return
+                }
+                self.parentController?.push(self.context.sharedContext.makeFlashgramScreen(context: self.context, screen: .craft))
+            }),
             item("Удалить", "Chat/Context Menu/Delete", true, {
                 flashgramRemoveProfileGifts(uids: [uid])
             })

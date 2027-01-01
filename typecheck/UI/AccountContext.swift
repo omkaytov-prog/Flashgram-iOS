@@ -9,14 +9,15 @@ public final class PeerSelectionControllerParams { public init(context: AccountC
 public protocol PeerSelectionController: ViewController { var peerSelected: ((EnginePeer, Int64?) -> Void)? { get set } }
 public final class TelegramApplicationBindings { public let openUrl: (String) -> Void = { _ in } }
 public enum FlashgramGiftAction { case transfer; case sell }
-public enum FlashgramScreen { case transfer(address: String?, openReal: (() -> Void)?); case operation(uid: String); case gift(uid: String) }
+public enum FlashgramScreen { case transfer(address: String?, openReal: (() -> Void)?); case operation(uid: String); case gift(uid: String); case money; case craft }
 public struct AppConfiguration {}
 public enum PeerInfoControllerMode { case generic; case myProfile }
 public final class PeerInvitationImportersContext {}
-public struct StarsSubscriptionConfiguration { public let tonUsdRate: Double = 1.0; public static func with(appConfiguration: AppConfiguration) -> StarsSubscriptionConfiguration { return StarsSubscriptionConfiguration() } }
+public struct StarsSubscriptionConfiguration { public let tonUsdRate: Double = 1.0; public let usdWithdrawRate: Int64 = 1200; public static func with(appConfiguration: AppConfiguration) -> StarsSubscriptionConfiguration { return StarsSubscriptionConfiguration() } }
 public protocol WalletContextStub: AnyObject { var stateValue: WalletStateStub { get } }
 public struct WalletStateStub { public let walletAddress: String? = nil }
 public protocol SharedAccountContext: AnyObject {
+    func makeFlashgramScreen(context: AccountContext, screen: FlashgramScreen) -> ViewController; func makeWalletScreen(context: AccountContext, opensCollectibles: Bool) -> ViewController
     func makeWalletReceiveScreen(context: AccountContext, address: String) -> ViewController
     var currentPresentationData: Atomic<PresentationData> { get }; var presentationData: Signal<PresentationData, NoError> { get }; var applicationBindings: TelegramApplicationBindings { get }
     func makePeerInfoController(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)?, peer: EnginePeer, mode: PeerInfoControllerMode, avatarInitiallyExpanded: Bool, fromChat: Bool, requestsContext: PeerInvitationImportersContext?) async -> ViewController?

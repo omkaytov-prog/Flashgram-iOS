@@ -282,6 +282,13 @@ public func flashgramUpdateLocalProfile(_ peerId: PeerId, _ f: (FlashgramLocalPr
 
 /// What the profile page reads besides the peer itself: hours, address, rating and the number of subscribers.
 public func flashgramDisplayedCachedData(_ cachedData: CachedPeerData?, peerId: PeerId) -> CachedPeerData? {
+    var cachedData = cachedData
+    if let userData = cachedData as? CachedUserData {
+        let walletCard = flashgramDisplayedWalletCard(userData.walletCard, peerId: peerId)
+        if walletCard != userData.walletCard {
+            cachedData = userData.withUpdatedWalletCard(walletCard)
+        }
+    }
     guard let profile = flashgramLocalProfile(peerId) else {
         return cachedData
     }
@@ -1004,8 +1011,10 @@ public struct FlashgramOperation: Codable, Equatable {
     public var comment: String?
     /// The real gifts the operation hid.
     public var hiddenGiftKeys: [String]?
+    /// Whose Premium badge the operation turned on.
+    public var premiumPeerId: Int64?
 
-    public init(uid: String = UUID().uuidString, accountPeerId: PeerId, kind: Kind, amount: Int64, title: String, date: Int32, giftUids: [String] = [], messageIds: [EngineMessage.Id] = [], removedGifts: [FlashgramProfileGift] = [], peerId: PeerId? = nil, address: String? = nil, comment: String? = nil, hiddenGiftKeys: [String]? = nil) {
+    public init(uid: String = UUID().uuidString, accountPeerId: PeerId, kind: Kind, amount: Int64, title: String, date: Int32, giftUids: [String] = [], messageIds: [EngineMessage.Id] = [], removedGifts: [FlashgramProfileGift] = [], peerId: PeerId? = nil, address: String? = nil, comment: String? = nil, hiddenGiftKeys: [String]? = nil, premiumPeerId: PeerId? = nil) {
         self.uid = uid
         self.accountId = accountPeerId.toInt64()
         self.kind = kind
@@ -1019,6 +1028,7 @@ public struct FlashgramOperation: Codable, Equatable {
         self.address = address
         self.comment = comment
         self.hiddenGiftKeys = hiddenGiftKeys
+        self.premiumPeerId = premiumPeerId?.toInt64()
     }
 }
 
@@ -1125,6 +1135,43 @@ public func flashgramDisplayedGramBalance(accountPeerId: PeerId) -> Int64? {
     return flashgramLocalBalance(accountPeerId: accountPeerId, ton: true)
 }
 
+/// The operations that changed a balance shown instead of the real one, the newest first.
+public func flashgramBalanceOperations(accountPeerId: PeerId, ton: Bool) -> [FlashgramOperation] {
+    guard flashgramLocalGiftsEnabled(), flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) != nil else {
+        return []
+    }
+    return flashgramLoadOperations(accountPeerId: accountPeerId).filter { operation in
+        return operation.amount != 0 && (operation.kind == .gram) == ton
+    }.sorted(by: { $0.date > $1.date })
+}
+
+/// How much GRAM has come to the balance of this device in all, nil when the real one is shown.
+public func flashgramGramProceeds(accountPeerId: PeerId) -> Int64? {
+    guard let balance = flashgramDisplayedGramBalance(accountPeerId: accountPeerId) else {
+        return nil
+    }
+    let incoming = flashgramBalanceOperations(accountPeerId: accountPeerId, ton: true).reduce(Int64(0)) { result, operation in
+        return operation.amount > 0 ? result.addingReportingOverflow(operation.amount).partialValue : result
+    }
+    return max(balance, incoming)
+}
+
+/// A list of the server, the newest first, with the entries of this device in their places. Entries of this device that
+/// are already in the list are replaced.
+func flashgramMergedHistory<T>(_ items: [T], with localItems: [T], isLocal: (T) -> Bool, date: (T) -> Int32) -> [T] {
+    var result: [T] = []
+    var index = 0
+    for item in items where !isLocal(item) {
+        while index < localItems.count, date(localItems[index]) >= date(item) {
+            result.append(localItems[index])
+            index += 1
+        }
+        result.append(item)
+    }
+    result.append(contentsOf: localItems[index...])
+    return result
+}
+
 /// Changes who gave the gifts of an operation, to whom, when and with what words. Their cards move with them.
 public func flashgramChangeGifts(account: Account, operation: FlashgramOperation, senderPeerId: PeerId?, recipientPeerId: PeerId, date: Int32, text: String?) -> Signal<Void, NoError> {
     let postbox = account.postbox
@@ -1197,6 +1244,13 @@ public func flashgramUndoOperation(account: Account, operation: FlashgramOperati
     if let hiddenGiftKeys = operation.hiddenGiftKeys, !hiddenGiftKeys.isEmpty {
         flashgramUnhideGifts(accountPeerId: PeerId(operation.accountId), keys: hiddenGiftKeys)
     }
+    if let premiumPeerId = operation.premiumPeerId {
+        flashgramUpdateLocalProfile(PeerId(premiumPeerId), { profile in
+            var profile = profile
+            profile.premiumBadge = false
+            return profile
+        })
+    }
     flashgramRemoveOperation(uid: operation.uid)
     if operation.messageIds.isEmpty {
         return .single(Void())
@@ -1212,7 +1266,16 @@ private struct FlashgramWalletCard: Codable {
     var address: String?
     /// The local collectibles on the card, as the wallet module encodes them.
     var stickers: Data?
+    /// The same ones as the card in the profile shows them, and the one that colours it.
+    var profileStickers: [WalletCard.Sticker]?
+    var backgroundNft: WalletNftItem?
 }
+
+/// The address of a local collectible in the wallet starts with this, its uid follows.
+public let flashgramWalletPrefix: String = "flashgram:"
+
+/// How many collectibles fit on the card.
+private let flashgramWalletCardLimit: Int = 10
 
 private let flashgramWalletCards = FlashgramStore<[String: FlashgramWalletCard]>(name: "wallet", empty: [:])
 
@@ -1238,12 +1301,52 @@ public func flashgramWalletStickers(accountPeerId: PeerId) -> Data? {
     return flashgramWalletCards.get()["\(accountPeerId.toInt64())"]?.stickers
 }
 
-public func flashgramSetWalletStickers(accountPeerId: PeerId, stickers: Data?) {
+public func flashgramSetWalletStickers(accountPeerId: PeerId, stickers: Data?, profileStickers: [WalletCard.Sticker], backgroundNft: WalletNftItem?) {
     flashgramWalletCards.update { cards in
         var cards = cards
-        cards["\(accountPeerId.toInt64())", default: FlashgramWalletCard()].stickers = stickers
+        var card = cards["\(accountPeerId.toInt64())"] ?? FlashgramWalletCard()
+        card.stickers = stickers
+        card.profileStickers = profileStickers.isEmpty ? nil : profileStickers
+        card.backgroundNft = backgroundNft
+        cards["\(accountPeerId.toInt64())"] = card
         return cards
     }
+}
+
+/// The card in the own profile: with the balance, the address and the collectibles of this device. It can be given a
+/// card that it has already returned.
+public func flashgramDisplayedWalletCard(_ card: WalletCard?, peerId: PeerId) -> WalletCard? {
+    let accountId = peerId.toInt64()
+    guard flashgramLocalGiftsEnabled(), flashgramCurrentAccount.with({ $0 }) == accountId else {
+        return card
+    }
+    let stored = flashgramWalletCards.get()["\(accountId)"]
+    let balance = flashgramLocalBalance(accountPeerId: peerId, ton: true)
+    let isOwned: (WalletNftItem) -> Bool = { nft in
+        // A gift that was sold, given away or hidden is off the card.
+        guard let gift = flashgramProfileGift(uid: String(nft.address.dropFirst(flashgramWalletPrefix.count))) else {
+            return false
+        }
+        return gift.accountId == accountId && gift.ownerId == accountId && !gift.isHidden
+    }
+    let stickers = (stored?.profileStickers ?? []).filter { isOwned($0.nft) }
+    guard card != nil || balance != nil else {
+        return nil
+    }
+    if balance == nil && stored?.address == nil && stickers.isEmpty {
+        return card
+    }
+    let realStickers = (card?.stickers ?? []).filter { !$0.nft.address.hasPrefix(flashgramWalletPrefix) }
+    var backgroundNft = card?.backgroundNft
+    if let localNft = stored?.backgroundNft, isOwned(localNft) {
+        backgroundNft = localNft
+    }
+    return WalletCard(
+        address: stored?.address ?? card?.address ?? "",
+        balance: balance ?? card?.balance ?? 0,
+        stickers: Array((realStickers + stickers).suffix(flashgramWalletCardLimit)),
+        backgroundNft: backgroundNft
+    )
 }
 
 // MARK: - Drafts

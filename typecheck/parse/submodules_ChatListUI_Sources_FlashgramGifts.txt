@@ -27,8 +27,8 @@ private func flashgramAttributeName(_ attribute: StarGift.UniqueGift.Attribute) 
 }
 
 private func flashgramCatalogue(_ context: AccountContext) -> Signal<[StarGift.Gift], NoError> {
-    return context.engine.payments.cachedStarGifts()
-    |> take(1)
+    let payments = context.engine.payments
+    let gifts = payments.cachedStarGifts()
     |> map { gifts -> [StarGift.Gift] in
         return (gifts ?? []).compactMap { item -> StarGift.Gift? in
             if case let .generic(gift) = item {
@@ -37,9 +37,25 @@ private func flashgramCatalogue(_ context: AccountContext) -> Signal<[StarGift.G
             return nil
         }.sorted(by: { $0.price < $1.price })
     }
+    // Telegram keeps the catalogue only once it was asked for it.
+    let loaded = Signal<[StarGift.Gift], NoError> { subscriber in
+        let update = payments.keepStarGiftsUpdated().startStandalone()
+        let disposable = (gifts
+        |> filter { !$0.isEmpty }
+        |> take(1)).start(next: { gifts in
+            subscriber.putNext(gifts)
+        }, completed: {
+            subscriber.putCompletion()
+        })
+        return ActionDisposable {
+            update.dispose()
+            disposable.dispose()
+        }
+    }
+    return flashgramTimed(loaded, [])
 }
 
-private let flashgramCatalogueProblem = "Каталог подарков ещё не загрузился. Открой раздел подарков в Telegram и попробуй снова."
+private let flashgramCatalogueProblem = "Каталог подарков не загрузился. Проверь интернет и попробуй ещё раз."
 
 private func flashgramGiftPicker(context: AccountContext, title: String, gifts: [StarGift.Gift], completion: @escaping (StarGift.Gift) -> Void) -> ViewController {
     return flashgramMenuController(context: context, title: title, rows: { host, rows in
@@ -1317,7 +1333,7 @@ func flashgramCraft(context: AccountContext, host: FlashgramMenuHost) {
 private let flashgramCraftChance = 20
 
 /// Crafting from the gifts of the own profile: they are used up, and it can fail.
-private func flashgramCraftController(context: AccountContext) -> ViewController {
+func flashgramCraftController(context: AccountContext) -> ViewController {
     let accountPeerId = context.account.peerId
     let chosen = Atomic<[String]>(value: [])
 
@@ -1381,9 +1397,21 @@ private func flashgramCraftController(context: AccountContext) -> ViewController
             rows.text("status", host.status)
         }
 
+        rows.button("craftCatalogue", "Скрафтить из каталога: 2 подарка → NFT…", { [weak host] in
+            if let host {
+                flashgramCraft(context: context, host: host)
+            }
+        })
+        rows.text("craftCatalogueFooter", "Свои подарки для этого не нужны, крафт из каталога всегда удачный.")
+
         rows.header("Мои подарки: \(selected.count) из 4")
         if gifts.isEmpty {
-            rows.text("empty", "Пока пусто. Сначала добавь себе подарки.")
+            rows.text("empty", "Пока пусто. Добавь себе подарки или купи их в маркете за локальный баланс.")
+            rows.button("addOwn", "Добавить себе…", { [weak host] in
+                host?.openOwnPeer { peer in
+                    host?.push(flashgramGiftFormController(context: context, owner: peer))
+                }
+            })
         }
         for gift in gifts {
             let uid = gift.uid
@@ -1733,13 +1761,8 @@ func flashgramGiftsMenuController(context: AccountContext) -> ViewController {
                 }
             }
         })
-        rows.button("craftOwn", "Крафт из своих подарков…", { [weak host] in
+        rows.button("craftOwn", "Крафт подарков…", { [weak host] in
             host?.push(flashgramCraftController(context: context))
-        })
-        rows.button("craft", "Крафт из каталога: 2 подарка → NFT…", { [weak host] in
-            if let host {
-                flashgramCraft(context: context, host: host)
-            }
         })
         if !host.status.isEmpty {
             rows.text("status", host.status)

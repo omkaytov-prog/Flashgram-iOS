@@ -7,14 +7,20 @@ import WalletContext
 // Flashgram: what the wallet shows from this device instead of or next to the real things. None of it is sent, and the
 // real wallet with its address, its balance and its operations stays as it is.
 
-private let flashgramWalletPrefix = "flashgram:"
-
 struct FlashgramWalletData: Equatable {
     var balance: Int64?
     var address: String?
     var transactions: [WalletContext.Transaction] = []
     var collectibles: [WalletContext.Collectible] = []
+
+    /// Whether there is anything to show without a real wallet.
+    var isPresent: Bool {
+        return self.balance != nil || self.address != nil || !self.transactions.isEmpty || !self.collectibles.isEmpty
+    }
 }
+
+/// Stands for the address where there is no real wallet: the card can be decorated, and nothing is saved to Telegram.
+let flashgramNoWalletAddress = "flashgram"
 
 /// The uid behind the id of a local operation or the address of a local collectible; nil for the real ones.
 func flashgramWalletUid(_ id: String) -> String? {
@@ -107,7 +113,19 @@ func flashgramLoadCardStickers(context: AccountContext) -> [WalletContext.CardSt
 }
 
 func flashgramSaveCardStickers(context: AccountContext, stickers: [WalletContext.CardSticker]) {
-    flashgramSetWalletStickers(accountPeerId: context.account.peerId, stickers: stickers.isEmpty ? nil : try? JSONEncoder().encode(stickers))
+    // The profile shows the card in Telegram's own form.
+    let profileStickers = stickers.compactMap { sticker -> WalletCard.Sticker? in
+        guard let nft = sticker.gift.nft else {
+            return nil
+        }
+        return WalletCard.Sticker(coordinates: sticker.serverSticker.coordinates, nft: nft)
+    }
+    flashgramSetWalletStickers(
+        accountPeerId: context.account.peerId,
+        stickers: stickers.isEmpty ? nil : try? JSONEncoder().encode(stickers),
+        profileStickers: profileStickers,
+        backgroundNft: stickers.last(where: { $0.style != nil })?.gift.nft
+    )
 }
 
 /// The card with both kinds of stickers. Only one gift colours it, so a local one that does takes the colour over.

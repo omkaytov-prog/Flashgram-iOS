@@ -981,15 +981,23 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
     if let walletContext = context.walletContext {
         walletBalance = combineLatest(walletContext.state, flashgramLocalDataUpdates())
         |> map { state, _ -> Int64? in
+            // Flashgram: the balance set on this device, when there is one.
+            if let balance = flashgramDisplayedGramBalance(accountPeerId: context.account.peerId) {
+                return balance
+            }
             guard case .wallet = state.phase else {
                 return nil
             }
-            // Flashgram: the balance set on this device, when there is one.
-            return flashgramDisplayedGramBalance(accountPeerId: context.account.peerId) ?? state.balance.currentValue
+            return state.balance.currentValue
         }
         |> distinctUntilChanged
     } else {
         walletBalance = .single(nil)
+    }
+    // Flashgram: a change made on this device reaches the open screen at once.
+    let localWalletBalance: Signal<Int64?, NoError> = combineLatest(walletBalance, flashgramLocalDataUpdates())
+    |> map { walletBalance, _ -> Int64? in
+        return walletBalance
     }
     
     let profileGiftsContext = ProfileGiftsContext(account: context.account, peerId: peerId)
@@ -1035,7 +1043,7 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
         starsState,
         tonState,
         businessConnectedBot,
-        walletBalance
+        localWalletBalance
     )
     |> map { peerView, accountsAndPeers, accountSessions, privacySettings, sharedPreferences, notifications, stickerPacks, hasPassport, accountPreferences, suggestions, limits, hasPassword, isPowerSavingEnabled, hasStories, bots, personalChannel, starsState, tonState, businessConnectedBot, walletBalance -> PeerInfoScreenData in
         let (notificationExceptions, notificationsAuthorizationStatus, notificationsWarningSuppressed, contactsWarning) = notifications
@@ -1594,11 +1602,14 @@ public func peerInfoScreenData(
             if isMyProfile, peerId == context.account.peerId, let walletContext = context.walletContext {
                 walletBalance = combineLatest(walletContext.state, flashgramLocalDataUpdates())
                 |> map { state, _ -> Int64? in
+                    if let balance = flashgramDisplayedGramBalance(accountPeerId: context.account.peerId) {
+                        return balance
+                    }
                     guard case .wallet = state.phase,
                           WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 }).isAvailable else {
                         return nil
                     }
-                    return flashgramDisplayedGramBalance(accountPeerId: context.account.peerId) ?? state.balance.currentValue
+                    return state.balance.currentValue
                 }
                 |> distinctUntilChanged
             } else {
@@ -1629,10 +1640,11 @@ public func peerInfoScreenData(
                 premiumGiftOptions,
                 webAppPermissions,
                 savedMusicContext.state,
-                combineLatest(businessConnectedBot, walletBalance, agentState)
+                // Flashgram: a change made on this device reaches the open profile at once.
+                combineLatest(businessConnectedBot, walletBalance, agentState, flashgramLocalDataUpdates())
             )
             |> mapToSignal { peerView, availablePanes, globalNotificationSettings, encryptionKeyFingerprint, status, hasStories, hasStoryArchive, recommendedBots, accountIsPremium, savedMessagesPeer, hasSavedMessagesChats, hasSavedMessages, hasSavedMessageTags, hasBotPreviewItems, personalChannel, privacySettings, starsRevenueContextAndState, revenueContextAndState, premiumGiftOptions, webAppPermissions, savedMusicState, businessConnectedBotAndWalletBalanceAndAgentState -> Signal<PeerInfoScreenData, NoError> in
-                let (businessConnectedBot, walletBalance, agentState) = businessConnectedBotAndWalletBalanceAndAgentState
+                let (businessConnectedBot, walletBalance, agentState, _) = businessConnectedBotAndWalletBalanceAndAgentState
                 var availablePanes = availablePanes
                 if isMyProfile {
                     availablePanes?.insert(.stories, at: 0)
@@ -1936,7 +1948,8 @@ public func peerInfoScreenData(
             let personalChannel = peerInfoPersonalOrLinkedChannel(context: context, peerId: peerId, isSettings: false)
             let personalChannelAndFirstWelcomeMessageText = combineLatest(
                 personalChannel,
-                peerInfoFirstWelcomeMessageText(context: context, peerId: peerId)
+                peerInfoFirstWelcomeMessageText(context: context, peerId: peerId),
+                flashgramLocalDataUpdates()
             )
             
             let forcedLinkedCommunityId = Atomic<EnginePeer.Id?>(value: nil)
@@ -1964,7 +1977,7 @@ public func peerInfoScreenData(
                 personalChannelAndFirstWelcomeMessageText
             )
             |> mapToSignal { peerView, availablePanes, globalNotificationSettings, status, currentInvitationsContext, invitations, currentRequestsContext, requests, hasStories, accountIsPremium, recommendedChannels, hasSavedMessages, hasSavedMessagesChats, hasSavedMessageTags, isPremiumRequiredForStoryPosting, starsRevenueContextAndState, revenueContextAndState, profileGiftsState, personalChannelAndFirstWelcomeMessageText -> Signal<PeerInfoScreenData, NoError> in
-                let (personalChannel, firstWelcomeMessageText) = personalChannelAndFirstWelcomeMessageText
+                let (personalChannel, firstWelcomeMessageText, _) = personalChannelAndFirstWelcomeMessageText
 
                 if let channel = peerViewMainPeer(peerView) as? TelegramChannel, channel.hasPermission(.manageWelcomeMessages) {
                     let wasRefreshed = didRefreshWelcomeMessages.swap(true)

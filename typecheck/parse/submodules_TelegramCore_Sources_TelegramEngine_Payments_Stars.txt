@@ -567,6 +567,62 @@ private func flashgramLocalBalanceOverride(accountPeerId: EnginePeer.Id, ton: Bo
     return StarsAmount(value: amount, nanos: 0)
 }
 
+/// Flashgram: the id of an operation of this device in the history starts with this, its uid follows.
+private let flashgramTransactionPrefix = "flashgram:"
+
+public func flashgramTransactionUid(_ transaction: StarsContext.State.Transaction) -> String? {
+    return transaction.id.hasPrefix(flashgramTransactionPrefix) ? String(transaction.id.dropFirst(flashgramTransactionPrefix.count)) : nil
+}
+
+/// Flashgram: the operations of this device in the form of Telegram's own history.
+private func flashgramLocalTransactions(account: Account, ton: Bool) -> Signal<[StarsContext.State.Transaction], NoError> {
+    let accountPeerId = account.peerId
+    let postbox = account.postbox
+    return flashgramLocalDataUpdates()
+    |> mapToSignal { _ -> Signal<[StarsContext.State.Transaction], NoError> in
+        let operations = flashgramBalanceOperations(accountPeerId: accountPeerId, ton: ton)
+        if operations.isEmpty {
+            return .single([])
+        }
+        return postbox.transaction { transaction -> [StarsContext.State.Transaction] in
+            return operations.compactMap { operation -> StarsContext.State.Transaction? in
+                guard let peer = operation.peerId.flatMap({ transaction.getPeer(PeerId($0)) }) ?? transaction.getPeer(accountPeerId) else {
+                    return nil
+                }
+                return StarsContext.State.Transaction(
+                    flags: [],
+                    id: "\(flashgramTransactionPrefix)\(operation.uid)",
+                    count: CurrencyAmount(amount: StarsAmount(value: operation.amount, nanos: 0), currency: ton ? .ton : .stars),
+                    date: operation.date,
+                    peer: .peer(EnginePeer(peer)),
+                    title: operation.title,
+                    description: operation.comment,
+                    photo: nil,
+                    transactionDate: nil,
+                    transactionUrl: nil,
+                    paidMessageId: nil,
+                    giveawayMessageId: nil,
+                    media: [],
+                    subscriptionPeriod: nil,
+                    starGift: nil,
+                    floodskipNumber: nil,
+                    starrefCommissionPermille: nil,
+                    starrefPeerId: nil,
+                    starrefAmount: nil,
+                    paidMessageCount: nil,
+                    premiumGiftMonths: nil,
+                    adsProceedsFromDate: nil,
+                    adsProceedsToDate: nil
+                )
+            }
+        }
+    }
+}
+
+private func flashgramWithLocalTransactions(_ transactions: [StarsContext.State.Transaction], _ localTransactions: [StarsContext.State.Transaction]) -> [StarsContext.State.Transaction] {
+    return flashgramMergedHistory(transactions, with: localTransactions, isLocal: { flashgramTransactionUid($0) != nil }, date: { $0.date })
+}
+
 private final class StarsContextImpl {
     private let account: Account
     fileprivate let peerId: EnginePeer.Id
@@ -580,6 +636,11 @@ private final class StarsContextImpl {
     
     private let disposable = MetaDisposable()
     private var updateDisposable: Disposable?
+
+    // Flashgram: the operations of this device, and whether its balance is shown.
+    private var flashgramTransactions: [StarsContext.State.Transaction] = []
+    private var flashgramShowsLocalBalance = false
+    private let flashgramDisposable = MetaDisposable()
     
     init(account: Account, ton: Bool) {
         assert(Queue.mainQueue().isCurrent())
@@ -601,11 +662,32 @@ private final class StarsContextImpl {
             self.updateState(StarsContext.State(flags: [], balance: balance, subscriptions: state.subscriptions, canLoadMoreSubscriptions: state.canLoadMoreSubscriptions, transactions: state.transactions, canLoadMoreTransactions: state.canLoadMoreTransactions, isLoading: false))
             self.load(force: true)
         })
+
+        self.flashgramDisposable.set((flashgramLocalTransactions(account: account, ton: ton)
+        |> deliverOnMainQueue).start(next: { [weak self] transactions in
+            guard let self else {
+                return
+            }
+            self.flashgramTransactions = transactions
+            let localBalance = flashgramLocalBalanceOverride(accountPeerId: self.account.peerId, ton: self.ton)
+            let showedLocalBalance = self.flashgramShowsLocalBalance
+            self.flashgramShowsLocalBalance = localBalance != nil
+            if let state = self._state {
+                self.updateState(state)
+            } else if let localBalance {
+                self.updateState(StarsContext.State(flags: [], balance: localBalance, subscriptions: [], canLoadMoreSubscriptions: false, transactions: [], canLoadMoreTransactions: false, isLoading: false))
+            }
+            if showedLocalBalance && localBalance == nil {
+                // The real balance is shown again.
+                self.load(force: true)
+            }
+        }))
     }
     
     deinit {
         assert(Queue.mainQueue().isCurrent())
         self.disposable.dispose()
+        self.flashgramDisposable.dispose()
         self.updateDisposable?.dispose()
     }
     
@@ -640,7 +722,8 @@ private final class StarsContextImpl {
             return
         }
         var transactions = state.transactions
-        if addTransaction {
+        // Flashgram: what is paid from the balance of this device is already in its history.
+        if addTransaction && !self.flashgramShowsLocalBalance {
             let count =  CurrencyAmount(amount: balance, currency: self.ton ? .ton : .stars)
             transactions.insert(.init(flags: [.isLocal], id: "\(arc4random())", count: count, date: Int32(Date().timeIntervalSince1970), peer: .appStore, title: nil, description: nil, photo: nil, transactionDate: nil, transactionUrl: nil, paidMessageId: nil, giveawayMessageId: nil, media: [], subscriptionPeriod: nil, starGift: nil, floodskipNumber: nil, starrefCommissionPermille: nil, starrefPeerId: nil, starrefAmount: nil, paidMessageCount: nil, premiumGiftMonths: nil, adsProceedsFromDate: nil, adsProceedsToDate: nil), at: 0)
         }
@@ -659,6 +742,7 @@ private final class StarsContextImpl {
         if let flashgramBalance = flashgramLocalBalanceOverride(accountPeerId: self.account.peerId, ton: self.ton) {
             state.balance = flashgramBalance
         }
+        state.transactions = flashgramWithLocalTransactions(state.transactions, self.flashgramTransactions)
         self._state = state
         self._statePromise.set(.single(state))
     }
@@ -1204,6 +1288,10 @@ private final class StarsTransactionsContextImpl {
     
     private let disposable = MetaDisposable()
     private var stateDisposable: Disposable?
+
+    // Flashgram: the operations of this device that belong in this list.
+    private var flashgramTransactions: [StarsContext.State.Transaction] = []
+    private let flashgramDisposable = MetaDisposable()
     
     init(account: Account, subject: StarsTransactionsContext.Subject, mode: StarsTransactionsContext.Mode) {
         assert(Queue.mainQueue().isCurrent())
@@ -1304,11 +1392,32 @@ private final class StarsTransactionsContextImpl {
                 }
             })
         }
+
+        if self.peerId == account.peerId {
+            self.flashgramDisposable.set((flashgramLocalTransactions(account: account, ton: self.ton)
+            |> deliverOnMainQueue).start(next: { [weak self] transactions in
+                guard let self else {
+                    return
+                }
+                self.flashgramTransactions = transactions.filter { transaction in
+                    switch mode {
+                    case .all:
+                        return true
+                    case .incoming:
+                        return transaction.count.amount > StarsAmount.zero
+                    case .outgoing:
+                        return transaction.count.amount < StarsAmount.zero
+                    }
+                }
+                self.updateState(self._state)
+            }))
+        }
     }
     
     deinit {
         assert(Queue.mainQueue().isCurrent())
         self.disposable.dispose()
+        self.flashgramDisposable.dispose()
         self.stateDisposable?.dispose()
     }
     
@@ -1345,6 +1454,8 @@ private final class StarsTransactionsContextImpl {
     }
     
     private func updateState(_ state: StarsTransactionsContext.State) {
+        var state = state
+        state.transactions = flashgramWithLocalTransactions(state.transactions, self.flashgramTransactions)
         self._state = state
         self._statePromise.set(.single(state))
     }

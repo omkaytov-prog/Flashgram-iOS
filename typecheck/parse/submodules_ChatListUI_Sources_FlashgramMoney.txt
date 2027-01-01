@@ -5,10 +5,12 @@ import SwiftSignalKit
 import AccountContext
 import TelegramCore
 import LocalizedPeerData
+import PresentationDataUtils
 import QrCodeUI
 import WalletContext
 
-// Flashgram: the balances shown instead of the real ones, with a history. Nothing can be paid with them.
+// Flashgram: the balances shown instead of the real ones, with a history. Gifts and Premium bought with them appear on
+// this device only.
 
 private func flashgramAmountText(_ amount: Int64, ton: Bool) -> String {
     return ton ? "\(flashgramGramText(amount)) GRAM" : "\(amount) ⭐"
@@ -110,10 +112,14 @@ private func flashgramAddBalanceRows(context: AccountContext, host: FlashgramMen
             return nil
         })
     })
-    let operations = flashgramLoadOperations(accountPeerId: accountPeerId).filter { $0.kind == kind }
+    // Gifts are paid in stars when they were not paid in GRAM.
+    let isShown: (FlashgramOperation) -> Bool = { operation in
+        return operation.kind == kind || (!ton && operation.kind == .gifts && operation.amount != 0)
+    }
+    let operations = flashgramLoadOperations(accountPeerId: accountPeerId).filter(isShown)
     if operations.count > 1 {
         rows.button("\(id)Order", "Порядок операций…", { [weak host] in
-            host?.push(flashgramOperationOrderController(context: context, contains: { $0.kind == kind }))
+            host?.push(flashgramOperationOrderController(context: context, contains: isShown))
         })
     }
     for operation in operations {
@@ -128,8 +134,58 @@ func flashgramMoneyController(context: AccountContext) -> ViewController {
     return flashgramMenuController(context: context, title: "Деньги", rows: { host, rows in
         flashgramAddBalanceRows(context: context, host: host, rows: rows, ton: false)
         flashgramAddBalanceRows(context: context, host: host, rows: rows, ton: true)
-        rows.text("footer", "Меняется только показ на этом устройстве. Настоящие звёзды, GRAM и адрес кошелька не меняются, оплатить локальным балансом ничего нельзя.")
+        rows.header("Потратить")
+        rows.button("buyPremium", "Купить Telegram Premium…", { [weak host] in
+            if let host {
+                flashgramOfferPremium(context: context, host: host)
+            }
+        })
+        rows.link("decorateCard", "Украсить карту GRAM", "", { [weak host] in
+            flashgramEnableLocalGifts()
+            host?.push(context.sharedContext.makeWalletScreen(context: context, opensCollectibles: true))
+        })
+        rows.text("footer", "Этими звёздами и GRAM можно купить подарки, NFT из маркета и Premium. Всё куплено только на этом устройстве: настоящие деньги не списываются, в Telegram ничего не отправляется. Карту украшают твои NFT: удержи NFT под картой или перетащи его на неё.")
     })
+}
+
+/// Premium for the own profile or as a gift, paid from the balances of this device.
+func flashgramOfferPremium(context: AccountContext, host: FlashgramMenuHost) {
+    guard flashgramPaysLocally(context: context) else {
+        host.message("Сначала задай баланс звёзд или GRAM в «Деньги».")
+        return
+    }
+    let chooseTerm: (EnginePeer.Id) -> Void = { [weak host] recipientPeerId in
+        host?.choose("На сколько", [(1, "1 месяц"), (3, "3 месяца"), (6, "6 месяцев"), (12, "1 год")].map { term in
+            return (title: term.1, isDestructive: false, action: {
+                flashgramPresentPremiumPurchase(context: context, recipientPeerId: recipientPeerId, months: Int32(term.0), stars: nil, text: nil, openReal: nil, present: { alert in
+                    host?.present(alert)
+                }, push: { screen in
+                    host?.push(screen)
+                }, started: {}, finished: { isBought in
+                    if !isBought {
+                        host?.message("Не получилось: баланс изменился. Попробуй ещё раз.")
+                    } else if recipientPeerId == context.account.peerId {
+                        host?.message("Готово. Значок Premium уже в твоём профиле на этом устройстве.")
+                    } else {
+                        host?.message("Готово. Карточка Premium появилась в чате только у тебя.")
+                    }
+                })
+            })
+        })
+    }
+    host.choose("Кому Premium", [
+        (title: "Мне", isDestructive: false, action: {
+            chooseTerm(context.account.peerId)
+        }),
+        (title: "Другому человеку…", isDestructive: false, action: { [weak host] in
+            host?.pickPeer("Кому Premium", filter: [.onlyPrivateChats]) { peer in
+                // The list of chats is closing.
+                Queue.mainQueue().after(0.5) {
+                    chooseTerm(peer.id)
+                }
+            }
+        })
+    ])
 }
 
 // MARK: - Address
@@ -446,6 +502,10 @@ public func flashgramScreen(context: AccountContext, screen: FlashgramScreen) ->
         return flashgramOperationController(context: context, uid: uid)
     case let .gift(uid):
         return flashgramGiftController(context: context, uid: uid)
+    case .money:
+        return flashgramMoneyController(context: context)
+    case .craft:
+        return flashgramCraftController(context: context)
     }
 }
 

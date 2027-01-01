@@ -111,6 +111,10 @@ private struct FlashgramMenuEntry: ItemListNodeEntry {
 
     func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
         let row = self.row
+        // The list keeps an unchanged row with its old closures, so a tap asks the screen for the row of now.
+        let current: () -> FlashgramMenuRow = { [weak host = arguments as? FlashgramMenuHost] in
+            return host?.rows[row.id] ?? row
+        }
         switch row.kind {
         case .header:
             return ItemListSectionHeaderItem(presentationData: presentationData, text: row.title, sectionId: self.section)
@@ -118,19 +122,19 @@ private struct FlashgramMenuEntry: ItemListNodeEntry {
             return ItemListTextItem(presentationData: presentationData, text: .plain(row.title), sectionId: self.section)
         case let .toggle(value):
             return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: row.title, value: value, sectionId: self.section, style: .blocks, updated: { value in
-                row.toggled(value)
+                current().toggled(value)
             })
         case let .link(label):
             return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: row.title, label: label, sectionId: self.section, style: .blocks, action: {
-                row.action()
+                current().action()
             })
         case .button, .destructive:
             return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: row.title, kind: row.kind == .destructive ? .destructive : .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
-                row.action()
+                current().action()
             })
         case let .check(value):
             return ItemListCheckboxItem(presentationData: presentationData, systemStyle: .glass, title: row.title, style: .left, checked: value, zeroSeparatorInsets: false, sectionId: self.section, action: {
-                row.action()
+                current().action()
             })
         case let .movable(isRevealed):
             // The row of the folder list: it has both the handle to drag and the button to delete.
@@ -138,7 +142,7 @@ private struct FlashgramMenuEntry: ItemListNodeEntry {
             return ChatListFilterPresetListItem(context: host.context, presentationData: presentationData, systemStyle: .glass, preset: .allChats, title: ChatFolderTitle(text: row.title, entities: [], enableAnimations: false), label: "", tagColor: nil, editing: ChatListFilterPresetListItemEditing(editable: true, editing: true, revealed: isRevealed), canBeReordered: true, canBeDeleted: true, isAllChats: false, isDisabled: false, sectionId: self.section, action: {}, setItemWithRevealedOptions: { [weak host] value, _ in
                 host?.setRevealed(row.id, value != nil)
             }, remove: {
-                row.action()
+                current().action()
             })
         }
     }
@@ -151,6 +155,8 @@ final class FlashgramMenuHost {
     fileprivate let refreshPromise = ValuePromise<Int>(0, ignoreRepeated: false)
     private let disposable = MetaDisposable()
     private(set) var status: String = ""
+    // The rows of now by id.
+    fileprivate var rows: [String: FlashgramMenuRow] = [:]
     // The order of the movable rows while one is dragged, and the one that shows its Delete button.
     fileprivate(set) var order: [String]?
     fileprivate(set) var revealedId: String?
@@ -375,6 +381,7 @@ func flashgramMenuController(context: AccountContext, title: String, rows: @esca
     |> map { presentationData, _, _ -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let menuRows = FlashgramMenuRows()
         rows(host, menuRows)
+        host.rows = Dictionary(menuRows.rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         let entries = menuRows.rows.enumerated().map { FlashgramMenuEntry(index: $0.offset, row: $0.element) }
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(title), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
         let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, animateChanges: false)

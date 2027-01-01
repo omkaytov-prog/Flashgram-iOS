@@ -1161,16 +1161,24 @@ private final class GiftViewSheetContent: CombinedComponent {
                     self?.shareGift()
                 }))
             }
-            items.append(item("Изменить…", "Chat/Context Menu/Settings", false, { [weak self] in
+            let openScreen: (FlashgramScreen) -> Void = { [weak self] screen in
                 guard let self, let controller = self.getController() as? GiftViewScreen, let navigationController = controller.navigationController as? NavigationController else {
                     return
                 }
-                let screen = self.context.sharedContext.makeFlashgramScreen(context: self.context, screen: .gift(uid: uid))
+                let screen = self.context.sharedContext.makeFlashgramScreen(context: self.context, screen: screen)
                 controller.dismissAnimated()
                 Queue.mainQueue().after(0.4) {
                     navigationController.pushViewController(screen)
                 }
+            }
+            items.append(item("Изменить…", "Chat/Context Menu/Settings", false, {
+                openScreen(.gift(uid: uid))
             }))
+            if gift.ownerId == self.context.account.peerId.toInt64() {
+                items.append(item("Крафт…", "Chat/Context Menu/Customize", false, {
+                    openScreen(.craft)
+                }))
+            }
             items.append(item("Удалить", "Chat/Context Menu/Delete", true, { [weak self] in
                 self?.deleteFlashgramGift(gift)
             }))
@@ -3019,7 +3027,9 @@ private final class GiftViewSheetContent: CombinedComponent {
             let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
             let giftTitle = "\(uniqueGift.title) #\(formatCollectibleNumber(uniqueGift.number, dateTimeFormat: presentationData.dateTimeFormat))"
             
-            if let resellTooEarlyTimestamp = self.resellTooEarlyTimestamp {
+            // Flashgram: a purchase from the balances of this device asks nothing from Telegram.
+            let paysLocally = flashgramPaysLocally(context: context)
+            if let resellTooEarlyTimestamp = self.resellTooEarlyTimestamp, !paysLocally {
                 let dateString = stringForFullDate(timestamp: resellTooEarlyTimestamp, strings: presentationData.strings, dateTimeFormat: presentationData.dateTimeFormat)
                 let alertController = textAlertController(
                     context: context,
@@ -3034,7 +3044,7 @@ private final class GiftViewSheetContent: CombinedComponent {
                 return
             }
             
-            guard self.buyForm != nil || uniqueGift.flags.contains(.isOnchainSale) else {
+            guard paysLocally || self.buyForm != nil || uniqueGift.flags.contains(.isOnchainSale) else {
                 let alertController = textAlertController(
                     context: context,
                     title: nil,
@@ -3083,7 +3093,7 @@ private final class GiftViewSheetContent: CombinedComponent {
                         return
                     }
                     
-                    if uniqueGift.flags.contains(.isOnchainSale) {
+                    if uniqueGift.flags.contains(.isOnchainSale) && !flashgramPaysLocally(accountPeerId: context.account.peerId, ton: true) {
                         // The purchase is only sent: the "purchase sent" toast already says the gift arrives once the
                         // network confirms it, so there is nothing to celebrate or navigate to yet.
                         controller.onchainPurchaseSent?(uniqueGift)
@@ -8002,6 +8012,11 @@ public class GiftViewScreen: ViewControllerComponentContainer {
                         tonBalance: walletBalance,
                         action: { [weak self] in
                             guard let self, let starsContext = context.starsContext, let navigationController = self.navigationController as? NavigationController else {
+                                return
+                            }
+                            if flashgramPaysLocally(accountPeerId: context.account.peerId, ton: isOnchainSale || self.balanceCurrency == .ton) {
+                                navigationController.pushViewController(context.sharedContext.makeFlashgramScreen(context: context, screen: .money))
+                                self.dismissAnimated()
                                 return
                             }
                             if isOnchainSale {

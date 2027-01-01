@@ -199,9 +199,19 @@ final class WalletGiftStickerCoordinator: NSObject, UIGestureRecognizerDelegate 
 
     func update(context: AccountContext, wallet: WalletContext, state: WalletContext.State?, card: WalletCardComponent.View?, visible: Bool) {
         let visible = visible || self.externalDrag || self.externalFlight
-        let isWallet: Bool
+        var isWallet: Bool
         if case .wallet? = state?.phase { isWallet = true } else { isWallet = false }
         var address = state?.walletAddress
+        // Flashgram: the collectibles of this device go on the card also where there is no real wallet.
+        if !isWallet, address == nil, let state, !self.flashgramAddresses.isEmpty {
+            switch state.phase {
+            case .creating, .empty, .failed:
+                isWallet = true
+                address = flashgramNoWalletAddress
+            case .wallet, .restoring:
+                break
+            }
+        }
         if address == nil, !isWallet, self.context === context, self.wallet === wallet { address = self.address }
         let restoring = self.context !== context || self.wallet !== wallet || self.address != address || !self.visible
         if self.context !== context || self.wallet !== wallet || self.address != address {
@@ -762,7 +772,9 @@ final class WalletGiftStickerCoordinator: NSObject, UIGestureRecognizerDelegate 
             self.flashgramStickers = local
             flashgramSaveCardStickers(context: context, stickers: local)
         }
-        self.wallet?.updateCardStickers(real, walletAddress: address)
+        if address != flashgramNoWalletAddress {
+            self.wallet?.updateCardStickers(real, walletAddress: address)
+        }
     }
 
     @objc private func tapped(_ recognizer: UITapGestureRecognizer) {
@@ -1301,6 +1313,8 @@ extension WalletGiftStickerCoordinator: WalletCollectibleStickerHost {
 
     fileprivate func styleAvailability(_ gift: WalletContext.Collectible) -> StyleAvailability {
         guard let context = self.context else { return .unavailable }
+        // Flashgram: a collectible of this device colours the card only here, so any of them can.
+        if flashgramWalletUid(gift.address) != nil { return .allowed }
         let configuration = WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
         guard configuration.cardBackgroundGiftCollections != nil else { return .unavailable }
         return configuration.allowsCardBackground(giftSlug: gift.giftSlug) ? .allowed : .restricted

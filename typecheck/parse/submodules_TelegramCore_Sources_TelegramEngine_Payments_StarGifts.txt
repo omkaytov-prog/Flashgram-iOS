@@ -1732,6 +1732,9 @@ public enum UpgradeStarGiftError {
 }
 
 func _internal_buyStarGift(account: Account, slug: String, peerId: EnginePeer.Id, price: CurrencyAmount?, hideName: Bool = true, text: String? = nil, entities: [MessageTextEntity]? = nil) -> Signal<Never, BuyStarGiftError> {
+    if let price, flashgramPaysLocally(accountPeerId: account.peerId, ton: price.currency == .ton) {
+        return flashgramBuyListedGift(account: account, slug: slug, price: price, recipientPeerId: peerId, text: text)
+    }
     let source: BotPaymentInvoiceSource = .starGiftResale(slug: slug, toPeerId: peerId, ton: price?.currency == .ton, hideName: hideName, text: text, entities: entities)
     return _internal_fetchBotPaymentForm(accountPeerId: account.peerId, postbox: account.postbox, network: account.network, source: source, themeParams: nil)
     |> map(Optional.init)
