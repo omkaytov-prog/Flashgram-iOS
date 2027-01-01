@@ -1,0 +1,135 @@
+import Foundation
+import SwiftSignalKit
+import AccountContext
+import TelegramCore
+import WalletContext
+
+// Flashgram: what the wallet shows from this device instead of or next to the real things. None of it is sent, and the
+// real wallet with its address, its balance and its operations stays as it is.
+
+private let flashgramWalletPrefix = "flashgram:"
+
+struct FlashgramWalletData: Equatable {
+    var balance: Int64?
+    var address: String?
+    var transactions: [WalletContext.Transaction] = []
+    var collectibles: [WalletContext.Collectible] = []
+}
+
+/// The uid behind the id of a local operation or the address of a local collectible; nil for the real ones.
+func flashgramWalletUid(_ id: String) -> String? {
+    return id.hasPrefix(flashgramWalletPrefix) ? String(id.dropFirst(flashgramWalletPrefix.count)) : nil
+}
+
+func flashgramWalletData(context: AccountContext) -> Signal<FlashgramWalletData, NoError> {
+    let accountPeerId = context.account.peerId
+    return flashgramLocalDataUpdates()
+    |> mapToSignal { _ -> Signal<FlashgramWalletData, NoError> in
+        guard flashgramLocalGiftsEnabled() else {
+            return .single(FlashgramWalletData())
+        }
+        let operations = flashgramLoadOperations(accountPeerId: accountPeerId).filter { $0.kind == .gram && $0.amount != 0 }
+        var peerIds: [EnginePeer.Id] = []
+        for operation in operations {
+            if let peerId = operation.peerId.flatMap({ EnginePeer.Id($0) }), !peerIds.contains(peerId) {
+                peerIds.append(peerId)
+            }
+        }
+        return context.engine.data.get(EngineDataMap(peerIds.map { TelegramEngine.EngineData.Item.Peer.Peer(id: $0) }))
+        |> map { peers -> FlashgramWalletData in
+            var data = FlashgramWalletData()
+            data.balance = flashgramDisplayedGramBalance(accountPeerId: accountPeerId)
+            data.address = flashgramWalletAddress(accountPeerId: accountPeerId)
+            data.transactions = operations.map { operation -> WalletContext.Transaction in
+                let peer: WalletContext.Transaction.Peer
+                if let peerId = operation.peerId.flatMap({ EnginePeer.Id($0) }), let loaded = peers[peerId], let value = loaded {
+                    peer = .user(value, address: "", domain: nil)
+                } else if let address = operation.address, !address.isEmpty {
+                    peer = .address(address, domain: nil)
+                } else {
+                    peer = .address("", domain: operation.title)
+                }
+                return WalletContext.Transaction(
+                    id: "\(flashgramWalletPrefix)\(operation.uid)",
+                    logicalTime: "0",
+                    timestamp: operation.date,
+                    direction: operation.amount > 0 ? .incoming : .outgoing,
+                    amount: operation.amount,
+                    fee: 0,
+                    peer: peer,
+                    comment: operation.comment
+                )
+            }
+            for gift in flashgramLoadProfileGifts(accountPeerId: accountPeerId, ownerPeerId: accountPeerId) where !gift.isHidden {
+                guard case let .unique(unique) = gift.gift else {
+                    continue
+                }
+                let address = "\(flashgramWalletPrefix)\(gift.uid)"
+                let name = "\(unique.title) #\(unique.number)"
+                data.collectibles.append(WalletContext.Collectible(
+                    address: address,
+                    name: name,
+                    kind: .gift,
+                    giftSlug: unique.slug,
+                    nft: WalletNftItem(collectionAddress: nil, address: address, ownerAddress: "", index: "\(unique.number)", name: name, description: nil, image: nil, imageSmall: nil, contentUrl: nil, lottie: nil, attributes: nil, extra: nil, gift: unique)
+                ))
+            }
+            return data
+        }
+    }
+    |> distinctUntilChanged
+}
+
+/// The real operations with the local ones at their dates.
+func flashgramMergedTransactions(_ transactions: [WalletContext.Transaction], with local: [WalletContext.Transaction]) -> [WalletContext.Transaction] {
+    if local.isEmpty {
+        return transactions
+    }
+    var result: [WalletContext.Transaction] = []
+    var rest = local.sorted(by: { $0.timestamp > $1.timestamp })[...]
+    for transaction in transactions {
+        while let next = rest.first, next.timestamp >= transaction.timestamp {
+            result.append(next)
+            rest.removeFirst()
+        }
+        result.append(transaction)
+    }
+    return result + rest
+}
+
+// MARK: - Stickers on the card
+
+func flashgramLoadCardStickers(context: AccountContext) -> [WalletContext.CardSticker] {
+    guard let data = flashgramWalletStickers(accountPeerId: context.account.peerId) else {
+        return []
+    }
+    return (try? JSONDecoder().decode([WalletContext.CardSticker].self, from: data)) ?? []
+}
+
+func flashgramSaveCardStickers(context: AccountContext, stickers: [WalletContext.CardSticker]) {
+    flashgramSetWalletStickers(accountPeerId: context.account.peerId, stickers: stickers.isEmpty ? nil : try? JSONEncoder().encode(stickers))
+}
+
+/// The card with both kinds of stickers. Only one gift colours it, so a local one that does takes the colour over.
+func flashgramMergedStickers(_ stickers: [WalletContext.CardSticker], with local: [WalletContext.CardSticker], limit: Int) -> [WalletContext.CardSticker] {
+    if local.isEmpty {
+        return stickers
+    }
+    let colours = local.contains(where: { $0.style != nil })
+    let real = colours ? stickers.map { $0.withStyle(nil) } : stickers
+    return WalletContext.CardSticker.validated(Array((real + local).suffix(limit)))
+}
+
+/// The real stickers of the card as they are saved to Telegram: with the colour that a local gift covers on this device.
+func flashgramRealStickers(_ stickers: [WalletContext.CardSticker], saved: [WalletContext.CardSticker]) -> [WalletContext.CardSticker] {
+    let real = stickers.filter { flashgramWalletUid($0.gift.address) == nil }
+    guard stickers.contains(where: { flashgramWalletUid($0.gift.address) != nil && $0.style != nil }) else {
+        return real
+    }
+    return real.map { sticker in
+        guard let style = saved.first(where: { $0.gift.address == sticker.gift.address })?.style else {
+            return sticker
+        }
+        return sticker.withStyle(style)
+    }
+}

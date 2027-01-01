@@ -1,0 +1,21 @@
+import Foundation
+import UIKit
+import SwiftSignalKit
+import Display
+import TelegramCore
+import ComponentFlow
+import AccountContext
+import AlertComponent
+import AlertInputFieldComponent
+
+// Flashgram: the original SIM Plan Check debug tool drives CTCellularPlanStatus — a CoreTelephony API added in
+// iOS 27 whose symbols (CTCellularPlanStatus, CTCellularPlanStatusAuthorization, CTCellularPlanStatusAvailability,
+// CTCellularPlanStatusAvailabilityConfidence) are absent from the iOS 26 SDK this build is compiled with. The whole
+// file therefore cannot compile against that SDK. It is a debug-only diagnostic reached from the Debug menu, so it is
+// reduced here to a notice; the public entry point keeps its signature for its single caller (DebugController).
+func presentSimPlanStatusCheck(context: AccountContext, present: @escaping (ViewController) -> Void) {
+    present(AlertScreen(context: context, content: [
+        AnyComponentWithIdentity(id: "title", component: AnyComponent(AlertTitleComponent(title: "SIM Plan Check"))),
+        AnyComponentWithIdentity(id: "text", component: AnyComponent(AlertTextComponent(content: .plain("Unavailable: this build was compiled with the iOS 26 SDK, which lacks the iOS 27 CTCellularPlanStatus API."))))
+    ], actions: [.init(title: "OK", type: .default)]))
+}
