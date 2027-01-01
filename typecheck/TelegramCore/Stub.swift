@@ -113,7 +113,6 @@ public extension EnginePeer {
     init(_ peer: Peer) { fatalError() }
     var addressName: String? { return nil }
     var usernames: [TelegramPeerUsername] { return [] }
-    var compactDisplayTitle: String { return "" }
     var nameColor: PeerColor? { return nil }
     var verificationIconFileId: Int64? { return nil }
     var effectiveProfileColor: PeerNameColor? { return nil }

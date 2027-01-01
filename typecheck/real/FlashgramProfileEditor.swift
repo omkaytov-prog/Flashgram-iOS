@@ -4,6 +4,7 @@ import Display
 import SwiftSignalKit
 import AccountContext
 import TelegramCore
+import LocalizedPeerData
 
 // Flashgram: how a profile looks on this device; the user's own one, another person's or a channel's.
 

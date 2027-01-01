@@ -4,6 +4,7 @@ import Display
 import SwiftSignalKit
 import AccountContext
 import TelegramCore
+import LocalizedPeerData
 
 // Flashgram: local gifts and collectibles. They exist only on this device: nothing is bought, paid or sent.
 
