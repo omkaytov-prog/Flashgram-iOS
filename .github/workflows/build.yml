@@ -76,6 +76,13 @@ jobs:
           if [ -z "$PICK" ]; then echo "::error::No Xcode on this runner"; exit 1; fi
           sudo xcode-select -s "$PICK/Contents/Developer"
           xcodebuild -version
+          # Some runners start without the Metal compiler, which the build needs.
+          for attempt in 1 2 3; do
+            if xcrun metal --version; then break; fi
+            echo "No Metal compiler, downloading it (attempt $attempt)"
+            sudo xcodebuild -downloadComponent MetalToolchain || sleep 20
+          done
+          xcrun metal --version
 
       - name: Download Telegram-iOS source
         if: steps.want.outputs.run == 'true'
