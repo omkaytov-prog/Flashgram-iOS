@@ -160,7 +160,11 @@ jobs:
         run: |
           set -x
           cd /Users/Shared/telegram-ios
-          if [ "$TARGET" = "device" ]; then CONFIG=release_arm64; else CONFIG=release_sim_arm64; fi
+          # Debug (-c dbg) rather than release (-c opt): the Xcode 26.6 Swift optimizer crashes with an
+          # internal compiler error on release-13.5 sources under -c opt (hit ShareScreen / RichTextEngineEditor,
+          # a different module each run — a non-deterministic optimizer ICE). -c dbg disables the optimizer, so
+          # the build completes; the app is functionally identical, just unoptimized, which is fine for sideload.
+          if [ "$TARGET" = "device" ]; then CONFIG=debug_arm64; else CONFIG=debug_sim_arm64; fi
           BUILD_NUMBER=$((100000 + GITHUB_RUN_NUMBER))
           # Provide bazel ourselves. versions.json pins the sha256 of the arm64 bazel, so on an
           # Intel host locate_bazel downloads the x86_64 binary, sees a different sha, deletes it
