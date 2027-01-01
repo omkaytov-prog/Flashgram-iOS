@@ -9,6 +9,10 @@ jobs:
     runs-on: ubuntu-latest
     container: swift:6.1
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [check.sh, logic.sh]
     steps:
       - uses: actions/checkout@v4
-      - run: bash typecheck/check.sh
+      - run: swift --version && bash typecheck/${{ matrix.script }}

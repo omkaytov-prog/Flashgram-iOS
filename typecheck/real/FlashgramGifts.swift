@@ -520,6 +520,11 @@ private func flashgramCopyCollection(context: AccountContext, host: FlashgramMen
             }
             // Only real gifts are copied, not the ones added to that profile on this device.
             let gifts = result.gifts.filter { $0.reference != nil }
+            let stored = flashgramLoadProfileGifts(accountPeerId: accountPeerId, ownerPeerId: owner.id).count
+            guard stored + gifts.count <= flashgramProfileGiftsLimit else {
+                host?.message("Вместе с уже добавленными получится больше \(flashgramProfileGiftsLimit) подарков. Удали часть локальных подарков и попробуй снова.")
+                return
+            }
             host?.confirm("Найдено подарков: \(gifts.count). Добавить их на этом устройстве?", "Добавить", {
                 let added = flashgramAppendProfileGifts(gifts.map { flashgramCopiedGift($0, from: source.id, accountPeerId: accountPeerId, ownerPeerId: owner.id) })
                 if added.isEmpty {

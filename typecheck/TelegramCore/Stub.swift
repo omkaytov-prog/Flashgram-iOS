@@ -10,12 +10,12 @@ public final class MessageTextEntity: Codable, Equatable { public static func ==
 public struct StickerPackReference {}
 public struct StickerMaskCoords {}
 public enum TelegramMediaFileAttribute { case FileName(fileName: String); case Sticker(displayText: String, packReference: StickerPackReference?, maskData: StickerMaskCoords?); case CustomEmoji(isPremium: Bool, isSingleColor: Bool, alt: String, packReference: StickerPackReference?) }
-public final class TelegramMediaFile: Media, Codable, Equatable { public let fileId: MediaId; public init(from decoder: Decoder) throws { fatalError() }; public func encode(to encoder: Encoder) throws {}; public var attributes: [TelegramMediaFileAttribute] { return [] }; public static func ==(a: TelegramMediaFile, b: TelegramMediaFile) -> Bool { return true } }
+public final class TelegramMediaFile: Media, Codable, Equatable { public let fileId: MediaId; public init(fileId: MediaId) { self.fileId = fileId }; public var attributes: [TelegramMediaFileAttribute] { return [] }; public static func ==(a: TelegramMediaFile, b: TelegramMediaFile) -> Bool { return true } }
 public struct StarsAmount: Equatable, Codable { public var value: Int64; public var nanos: Int32; public init(value: Int64, nanos: Int32) { self.value = value; self.nanos = nanos } }
 public struct CurrencyAmount: Equatable, Codable { public var amount: StarsAmount }
 public struct PeerCollectibleColor: Equatable, Codable {}
 public enum StarGift: Equatable, Codable {
-    public struct Gift: Equatable, Codable { public let id: Int64; public let title: String?; public let file: TelegramMediaFile; public let price: Int64 }
+    public struct Gift: Equatable, Codable { public let id: Int64; public let title: String?; public let file: TelegramMediaFile; public let price: Int64; public init(id: Int64, title: String?, file: TelegramMediaFile, price: Int64) { self.id = id; self.title = title; self.file = file; self.price = price } }
     public struct UniqueGift: Equatable, Codable {
         public struct Flags: OptionSet { public var rawValue: Int32; public init(rawValue: Int32) { self.rawValue = rawValue } }
         public enum Attribute: Equatable, Codable {
@@ -25,13 +25,13 @@ public enum StarGift: Equatable, Codable {
             case pattern(name: String, file: TelegramMediaFile, rarity: Rarity)
             case backdrop(name: String, id: Int32, innerColor: Int32, outerColor: Int32, patternColor: Int32, textColor: Int32, rarity: Rarity)
             case originalInfo(senderPeerId: EnginePeer.Id?, recipientPeerId: EnginePeer.Id, date: Int32, text: String?, entities: [MessageTextEntity]?)
-            public var attributeType: AttributeType { return .model }
+            public var attributeType: AttributeType { switch self { case .model: return .model; case .pattern: return .pattern; case .backdrop: return .backdrop; case .originalInfo: return .originalInfo } }
         }
         public enum Owner: Equatable { case peerId(EnginePeer.Id); case name(String); case address(String) }
-        public struct Availability: Equatable, Codable { public init(issued: Int32, total: Int32) {} }
+        public struct Availability: Equatable, Codable { public let issued: Int32; public let total: Int32; public init(issued: Int32, total: Int32) { self.issued = issued; self.total = total } }
         public let id: Int64; public let giftId: Int64; public let title: String; public let number: Int32; public let slug: String; public let attributes: [Attribute]; public let availability: Availability
         public let releasedBy: EnginePeer.Id?; public let valueAmount: Int64?; public let valueCurrency: String?; public let valueUsdAmount: Int64?; public let peerColor: PeerCollectibleColor?
-        public init(id: Int64, giftId: Int64, title: String, number: Int32, slug: String, owner: Owner?, attributes: [Attribute], availability: Availability, giftAddress: String?, resellAmounts: [CurrencyAmount]?, resellForTonOnly: Bool, releasedBy: EnginePeer.Id?, valueAmount: Int64?, valueCurrency: String?, valueUsdAmount: Int64?, flags: Flags, themePeerId: EnginePeer.Id?, peerColor: PeerCollectibleColor?, hostPeerId: EnginePeer.Id?, minOfferStars: Int64?, minOfferNanotons: Int64? = nil, feeBps: Int32? = nil, craftChancePermille: Int32?) { fatalError() }
+        public init(id: Int64, giftId: Int64, title: String, number: Int32, slug: String, owner: Owner?, attributes: [Attribute], availability: Availability, giftAddress: String?, resellAmounts: [CurrencyAmount]?, resellForTonOnly: Bool, releasedBy: EnginePeer.Id?, valueAmount: Int64?, valueCurrency: String?, valueUsdAmount: Int64?, flags: Flags, themePeerId: EnginePeer.Id?, peerColor: PeerCollectibleColor?, hostPeerId: EnginePeer.Id?, minOfferStars: Int64?, minOfferNanotons: Int64? = nil, feeBps: Int32? = nil, craftChancePermille: Int32?) { self.id = id; self.giftId = giftId; self.title = title; self.number = number; self.slug = slug; self.attributes = attributes; self.availability = availability; self.releasedBy = releasedBy; self.valueAmount = valueAmount; self.valueCurrency = valueCurrency; self.valueUsdAmount = valueUsdAmount; self.peerColor = peerColor }
     }
     case generic(StarGift.Gift)
     case unique(StarGift.UniqueGift)
@@ -87,7 +87,7 @@ public enum TelegramMediaActionType {
     case starGiftUnique(gift: StarGift, isUpgrade: Bool, isTransferred: Bool, savedToProfile: Bool, canExportDate: Int32?, transferStars: Int64?, isRefunded: Bool, isPrepaidUpgrade: Bool, peerId: EnginePeer.Id?, senderId: EnginePeer.Id?, savedId: Int64?, resaleAmount: CurrencyAmount?, canTransferDate: Int32?, canResaleDate: Int32?, dropOriginalDetailsStars: Int64?, assigned: Bool, fromOffer: Bool, canCraftAt: Int32?, isCrafted: Bool, text: String?, entities: [MessageTextEntity]?, nameHidden: Bool)
 }
 public final class TelegramMediaAction: Media { public init(action: TelegramMediaActionType) {} }
-func generateEphemeralLocalMessageId(peerId: PeerId, transaction: Transaction, namespace: MessageId.Namespace = 1) -> MessageId { fatalError() }
+func generateEphemeralLocalMessageId(peerId: PeerId, transaction: Transaction, namespace: MessageId.Namespace = 1) -> MessageId { return MessageId(peerId: peerId, namespace: namespace, id: Int32(transaction.added.count + 1)) }
 public struct MessageReaction: Equatable, Codable {
     public enum Reaction: Hashable, Comparable, Codable { case builtin(String); case custom(Int64); case stars }
     public var value: Reaction; public var count: Int32; public var chosenOrder: Int?
