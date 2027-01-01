@@ -609,32 +609,37 @@ func flashgramProfileGiftStates(accountPeerId: PeerId, ownerPeerId: PeerId, filt
         }
     }
     return (gifts.filter { $0.isPinned } + gifts.filter { !$0.isPinned }).map { item in
-        return ProfileGiftsContext.State.StarGift(
-            gift: item.gift,
-            reference: nil,
-            fromPeer: item.senderId.flatMap { peers[PeerId($0)] },
-            date: item.date,
-            text: item.text,
-            entities: nil,
-            nameHidden: false,
-            savedToProfile: true,
-            pinnedToTop: false,
-            convertStars: nil,
-            canUpgrade: false,
-            canExportDate: nil,
-            upgradeStars: nil,
-            transferStars: nil,
-            canTransferDate: nil,
-            canResaleDate: nil,
-            collectionIds: nil,
-            prepaidUpgradeHash: nil,
-            upgradeSeparate: false,
-            dropOriginalDetailsStars: nil,
-            number: nil,
-            isRefunded: false,
-            canCraftAt: nil
-        )
+        return flashgramProfileGiftState(item, fromPeer: item.senderId.flatMap { peers[PeerId($0)] })
     }
+}
+
+/// A local gift as an entry of the native grid.
+public func flashgramProfileGiftState(_ item: FlashgramProfileGift, fromPeer: EnginePeer?) -> ProfileGiftsContext.State.StarGift {
+    return ProfileGiftsContext.State.StarGift(
+        gift: item.gift,
+        reference: nil,
+        fromPeer: fromPeer,
+        date: item.date,
+        text: item.text,
+        entities: nil,
+        nameHidden: false,
+        savedToProfile: !item.isHidden,
+        pinnedToTop: false,
+        convertStars: nil,
+        canUpgrade: false,
+        canExportDate: nil,
+        upgradeStars: nil,
+        transferStars: nil,
+        canTransferDate: nil,
+        canResaleDate: nil,
+        collectionIds: nil,
+        prepaidUpgradeHash: nil,
+        upgradeSeparate: false,
+        dropOriginalDetailsStars: nil,
+        number: nil,
+        isRefunded: false,
+        canCraftAt: nil
+    )
 }
 
 /// The local gift behind an entry of the native grid; nil for a real one.
@@ -645,6 +650,98 @@ public func flashgramProfileGift(_ state: ProfileGiftsContext.State.StarGift, ac
     return flashgramLoadProfileGifts(accountPeerId: accountPeerId, ownerPeerId: ownerPeerId).first(where: { gift in
         return !gift.isHidden && gift.gift == state.gift && gift.date == state.date && gift.text == state.text
     })
+}
+
+/// The local gift whose card in a chat the message is; nil when that gift is gone: removed, sold, given away or upgraded.
+public func flashgramProfileGift(cardId: EngineMessage.Id, gift: StarGift, date: Int32, accountPeerId: PeerId) -> FlashgramProfileGift? {
+    guard let operation = flashgramLoadOperations(accountPeerId: accountPeerId).first(where: { $0.messageIds.contains(cardId) }) else {
+        return nil
+    }
+    let gifts = operation.giftUids.compactMap { flashgramProfileGift(uid: $0) }
+    return gifts.first(where: { $0.gift == gift && $0.date == date }) ?? (operation.messageIds.count == 1 ? gifts.first : nil)
+}
+
+public enum FlashgramUpgradeError: Error {
+    /// The gift is no longer there or is a collectible already.
+    case gone
+    case noBalance
+    case notEnough(balance: Int64)
+}
+
+/// A random model, pattern and backdrop.
+public func flashgramRandomLook(_ attributes: [StarGift.UniqueGift.Attribute]) -> [StarGift.UniqueGift.Attribute] {
+    return [StarGift.UniqueGift.Attribute.AttributeType.model, .pattern, .backdrop].compactMap { type in
+        return attributes.filter({ $0.attributeType == type }).randomElement()
+    }
+}
+
+/// Makes a collectible out of a local gift; `price` is taken from the local stars. It can be undone like any operation.
+public func flashgramUpgradeGift(accountPeerId: PeerId, uid: String, attributes: [StarGift.UniqueGift.Attribute], price: Int64) -> Result<FlashgramProfileGift, FlashgramUpgradeError> {
+    guard let gift = flashgramProfileGift(uid: uid), case let .generic(generic) = gift.gift else {
+        return .failure(.gone)
+    }
+    if price > 0 {
+        guard let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: false) else {
+            return .failure(.noBalance)
+        }
+        guard balance >= price else {
+            return .failure(.notEnough(balance: balance))
+        }
+        flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: false, value: balance - price)
+    }
+    let now = Int32(Date().timeIntervalSince1970)
+    let ownerPeerId = PeerId(gift.ownerId)
+    let unique = flashgramMakeLocalNft(from: generic, attributes: flashgramRandomLook(attributes), number: Int32.random(in: 1 ... 99999), ownerPeerId: ownerPeerId)
+    var upgraded = FlashgramProfileGift(accountPeerId: accountPeerId, ownerPeerId: ownerPeerId, gift: .unique(unique), date: now, senderPeerId: gift.senderId.flatMap { PeerId($0) }, text: gift.text)
+    upgraded.isPinned = gift.isPinned
+    upgraded.isHidden = gift.isHidden
+    flashgramRemoveProfileGifts(uids: [uid])
+    let added = flashgramAppendProfileGifts([upgraded])
+    flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: .gifts, amount: -price, title: "Улучшение: \(flashgramGiftTitle(.unique(unique)))", date: now, giftUids: added, removedGifts: [gift]))
+    return .success(added.first.flatMap { flashgramProfileGift(uid: $0) } ?? upgraded)
+}
+
+/// How a collectible looks as an emoji status; nil when it has no model, pattern or backdrop.
+public func flashgramEmojiStatus(_ gift: StarGift.UniqueGift) -> PeerEmojiStatus? {
+    var fileId: Int64?
+    var patternFileId: Int64?
+    var colors: (inner: Int32, outer: Int32, pattern: Int32, text: Int32)?
+    for attribute in gift.attributes {
+        switch attribute {
+        case let .model(_, file, _, _):
+            fileId = file.fileId.id
+        case let .pattern(_, file, _):
+            patternFileId = file.fileId.id
+        case let .backdrop(_, _, innerColor, outerColor, patternColor, textColor, _):
+            colors = (inner: innerColor, outer: outerColor, pattern: patternColor, text: textColor)
+        case .originalInfo:
+            break
+        }
+    }
+    guard let fileId, let patternFileId, let colors else {
+        return nil
+    }
+    return PeerEmojiStatus(content: .starGift(id: gift.id, fileId: fileId, title: "\(gift.title) #\(gift.number)", slug: gift.slug, patternFileId: patternFileId, innerColor: colors.inner, outerColor: colors.outer, patternColor: colors.pattern, textColor: colors.text), expirationDate: nil)
+}
+
+/// Puts the collectible next to the name of a profile on this device, or takes it off when `gift` is nil.
+public func flashgramWearGift(_ gift: StarGift.UniqueGift?, peerId: PeerId, title: String) -> Bool {
+    let emojiStatus = gift.flatMap { flashgramEmojiStatus($0) }
+    if gift != nil && emojiStatus == nil {
+        return false
+    }
+    flashgramUpdateLocalProfile(peerId, { profile in
+        var profile = profile
+        if !title.isEmpty {
+            profile.title = title
+        }
+        profile.emojiStatus = emojiStatus
+        if emojiStatus != nil {
+            profile.hidesEmojiStatus = nil
+        }
+        return profile
+    })
+    return true
 }
 
 /// A real gift of the account that is not shown on this device.

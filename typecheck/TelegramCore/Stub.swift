@@ -109,6 +109,8 @@ public final class ReactionsMessageAttribute: Equatable, MessageAttribute {
     public init(canViewList: Bool, isTags: Bool, reactions: [MessageReaction], recentPeers: [RecentPeer], topPeers: [TopPeer]) {}
     public static func ==(lhs: ReactionsMessageAttribute, rhs: ReactionsMessageAttribute) -> Bool { return true }
 }
+public class EffectMessageAttribute: MessageAttribute { public let id: Int64; public let isLocal: Bool; public init(id: Int64, isLocal: Bool = false) { self.id = id; self.isLocal = isLocal }; required public init(decoder: PostboxDecoder) { self.id = 0; self.isLocal = false }; public func encode(_ encoder: PostboxEncoder) {} }
+public func testOutgoing(_ attributes: [MessageAttribute], hasPremium: Bool) -> [MessageAttribute] { return flashgramOutgoingAttributes(attributes, hasPremium: hasPremium, isPremiumEffect: { $0 == 7 }) }
 public class ViewCountMessageAttribute: MessageAttribute { public init(count: Int) {} }
 public class ForwardCountMessageAttribute: MessageAttribute { public init(count: Int) {} }
 public final class PaidStarsMessageAttribute: Equatable, MessageAttribute { public init(stars: StarsAmount, postponeSending: Bool) {}; public static func ==(lhs: PaidStarsMessageAttribute, rhs: PaidStarsMessageAttribute) -> Bool { return true } }

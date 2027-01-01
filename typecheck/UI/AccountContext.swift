@@ -8,6 +8,7 @@ public struct ChatListNodePeersFilter: OptionSet { public var rawValue: Int32; p
 public final class PeerSelectionControllerParams { public init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, filter: ChatListNodePeersFilter = [.onlyWriteable], hasFilters: Bool = false, title: String? = nil) {} }
 public protocol PeerSelectionController: ViewController { var peerSelected: ((EnginePeer, Int64?) -> Void)? { get set } }
 public final class TelegramApplicationBindings { public let openUrl: (String) -> Void = { _ in } }
+public enum FlashgramGiftAction { case transfer; case sell }
 public enum FlashgramScreen { case transfer(address: String?, openReal: (() -> Void)?); case operation(uid: String); case gift(uid: String) }
 public struct AppConfiguration {}
 public enum PeerInfoControllerMode { case generic; case myProfile }

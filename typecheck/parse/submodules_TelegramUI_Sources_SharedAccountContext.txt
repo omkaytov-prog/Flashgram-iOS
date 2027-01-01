@@ -4945,6 +4945,10 @@ public final class SharedAccountContextImpl: SharedAccountContext {
         return flashgramScreen(context: context, screen: screen)
     }
 
+    public func performFlashgramGiftAction(context: AccountContext, uid: String, action: FlashgramGiftAction, controller: ViewController, completion: @escaping () -> ViewController?) -> AnyObject {
+        return flashgramPerformGiftAction(context: context, uid: uid, action: action, controller: controller, completion: completion)
+    }
+
     public func makeWalletScreen(context: AccountContext, opensCollectibles: Bool) -> ViewController {
         guard let walletContext = context.walletContext else {
             fatalError()

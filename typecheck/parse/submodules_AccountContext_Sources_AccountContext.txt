@@ -1563,6 +1563,12 @@ public enum FlashgramScreen {
     case gift(uid: String)
 }
 
+/// Flashgram: what the card of a gift of this device leaves to Flashgram's own dialogs.
+public enum FlashgramGiftAction {
+    case transfer
+    case sell
+}
+
 public protocol SharedAccountContext: AnyObject {
     var sharedContainerPath: String { get }
     var basePath: String { get }
@@ -1795,6 +1801,8 @@ public protocol SharedAccountContext: AnyObject {
     func makeStarsIntroScreen(context: AccountContext) -> ViewController
     func makeWalletScreen(context: AccountContext, opensCollectibles: Bool) -> ViewController
     func makeFlashgramScreen(context: AccountContext, screen: FlashgramScreen) -> ViewController
+    /// `completion` closes the card once the gift is gone and returns the screen under it; the result must be held.
+    func performFlashgramGiftAction(context: AccountContext, uid: String, action: FlashgramGiftAction, controller: ViewController, completion: @escaping () -> ViewController?) -> AnyObject
     func makeWalletReceiveScreen(context: AccountContext, address: String) -> ViewController
     func makeWalletReceiveScreen(context: AccountContext, address: String, isOwnWallet: Bool) -> ViewController
     func makeWalletReceiveScreen(context: AccountContext, address: String, appeared: @escaping () -> Void) -> ViewController

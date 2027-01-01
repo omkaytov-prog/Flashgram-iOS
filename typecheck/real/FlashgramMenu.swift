@@ -164,6 +164,11 @@ final class FlashgramMenuHost {
         self.disposable.dispose()
     }
 
+    /// Shows the dialogs on a screen that is not one of Flashgram's.
+    func attach(_ controller: ViewController) {
+        self.controller = controller
+    }
+
     var accountPeerId: EnginePeer.Id {
         return self.context.account.peerId
     }

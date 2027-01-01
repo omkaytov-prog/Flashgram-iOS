@@ -131,6 +131,25 @@ expect(flashgramLoadScheduledGifts(accountPeerId: me).count, waitingBefore - 3, 
 // order of operations
 let all = flashgramLoadOperations(accountPeerId: me).map { $0.uid }; flashgramOrderOperations(accountPeerId: me, uids: [all[2], all[0]])
 expect(Array(flashgramLoadOperations(accountPeerId: me).map { $0.uid }.prefix(3)), [all[2], all[1], all[0]], "operations moved"); flashgramAddOperation(FlashgramOperation(uid: "new", accountPeerId: me, kind: .stars, amount: 1, title: "x", date: 1)); expect(flashgramLoadOperations(accountPeerId: me)[0].uid, "new", "new one on top"); flashgramOrderOperations(accountPeerId: me, uids: nil); expect(flashgramHasOperationOrder(accountPeerId: me), false, "by date again")
+// upgrade in the card of a gift
+func upgrade(_ uid: String, _ price: Int64) -> String { switch flashgramUpgradeGift(accountPeerId: me, uid: uid, attributes: [], price: price) { case let .success(g): return "ok " + g.uid; case .failure(.gone): return "gone"; case .failure(.noBalance): return "no balance"; case let .failure(.notEnough(b)): return "has \(b)" } }
+let plain = flashgramAppendProfileGifts([FlashgramProfileGift(accountPeerId: me, ownerPeerId: me, gift: .generic(gift), date: 77, senderPeerId: other, text: "hi")])[0]
+flashgramUpdateProfileGift(uid: plain, { var g = $0; g.isPinned = true; return g })
+flashgramSetLocalBalance(accountPeerId: me, ton: false, value: nil); expect(upgrade(plain, 25), "no balance", "upgrade needs a balance")
+flashgramSetLocalBalance(accountPeerId: me, ton: false, value: 20); expect(upgrade(plain, 25), "has 20", "upgrade is too expensive"); expect(flashgramProfileGift(uid: plain) != nil, true, "the gift stays")
+flashgramSetLocalBalance(accountPeerId: me, ton: false, value: 30); let upgradedUid = String(upgrade(plain, 25).dropFirst(3)); let upgradedGift = flashgramProfileGift(uid: upgradedUid)!
+expect(flashgramLocalBalance(accountPeerId: me, ton: false), 5, "upgrade paid"); expect(flashgramProfileGift(uid: plain) == nil, true, "upgraded gift is gone"); expect(upgradedGift.isPinned, true, "still pinned"); expect(upgradedGift.text, "hi", "text stays"); expect(upgradedGift.senderId, other.toInt64(), "sender stays")
+if case let .unique(u) = upgradedGift.gift { expect(u.attributes.count, 3, "look"); expect(flashgramEmojiStatus(u) != nil, true, "can be worn"); expect(flashgramWearGift(u, peerId: me, title: "I"), true, "worn"); expect(flashgramLocalProfile(me)?.emojiStatus != nil, true, "status"); expect(flashgramWearGift(nil, peerId: me, title: ""), true, "taken off"); expect(flashgramLocalProfile(me)?.emojiStatus == nil, true, "no status") } else { expect(0, 1, "a collectible") }
+expect(upgrade(upgradedUid, 0), "gone", "a collectible is not upgraded"); expect(upgrade("none", 0), "gone", "no gift")
+let upgradeEntry = flashgramLoadOperations(accountPeerId: me).first(where: { $0.title.hasPrefix("Улучшение") })!; let _ = flashgramUndoOperation(account: account, operation: upgradeEntry).start()
+expect(flashgramLocalBalance(accountPeerId: me, ton: false), 30, "upgrade undone"); expect(flashgramProfileGift(uid: plain)?.isPinned, true, "the gift is back")
+// the card in a chat knows its gift
+deliver(.generic(gift), from: other, to: me, op: "card"); let cardEntry = entry("card"); let cardGift = flashgramProfileGift(uid: cardEntry.giftUids[0])!
+expect(flashgramProfileGift(cardId: cardEntry.messageIds[0], gift: .generic(gift), date: cardGift.date, accountPeerId: me)?.uid, cardGift.uid, "gift of a card")
+flashgramRemoveProfileGifts(uids: [cardGift.uid]); expect(flashgramProfileGift(cardId: cardEntry.messageIds[0], gift: .generic(gift), date: cardGift.date, accountPeerId: me) == nil, true, "card of a removed gift")
+// effects
+func effect(_ id: Int64, _ premium: Bool) -> Bool { return (testOutgoing([ViewCountMessageAttribute(count: 1), EffectMessageAttribute(id: id)], hasPremium: premium)[1] as! EffectMessageAttribute).isLocal }
+expect(effect(7, false), true, "premium effect stays here"); expect(effect(7, true), false, "sent with Premium"); expect(effect(3, false), false, "free effect is sent")
 // every profile has its own limit, and many gifts come together
 let keep = flashgramLoadProfileGifts(accountPeerId: me, ownerPeerId: me).count
 let _ = flashgramDeliverGifts(account: account, deliveries: (1 ... 1100).map { FlashgramGiftDelivery(operationId: "many", accountPeerId: me, gift: .generic(gift), senderPeerId: me, recipientPeerId: PeerId(300), text: nil, date: Int32($0), title: "x") }).start()

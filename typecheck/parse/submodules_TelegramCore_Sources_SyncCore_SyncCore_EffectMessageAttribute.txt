@@ -1,0 +1,24 @@
+import Foundation
+import Postbox
+
+public class EffectMessageAttribute: MessageAttribute {
+    public let id: Int64
+    
+    /// Flashgram: the effect is played on this device only, the message is sent without it.
+    public let isLocal: Bool
+    
+    public init(id: Int64, isLocal: Bool = false) {
+        self.id = id
+        self.isLocal = isLocal
+    }
+    
+    required public init(decoder: PostboxDecoder) {
+        self.id = decoder.decodeInt64ForKey("id", orElse: 0)
+        self.isLocal = decoder.decodeInt32ForKey("local", orElse: 0) != 0
+    }
+    
+    public func encode(_ encoder: PostboxEncoder) {
+        encoder.encodeInt64(self.id, forKey: "id")
+        encoder.encodeInt32(self.isLocal ? 1 : 0, forKey: "local")
+    }
+}
