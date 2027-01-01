@@ -15,6 +15,15 @@ expect(flashgramParseGram("1,5"), 1_500_000_000, "gram"); expect(flashgramParseG
 expect(flashgramGramText(1_500_000_000), "1,5", "gram text"); expect(flashgramGramText(-1), "-0,000000001", "nano text"); expect(flashgramGramText(1_000_000_000_000), "1000", "whole gram")
 // gifts
 let me = PeerId(100), other = PeerId(200), postbox = Postbox(), account = Account(peerId: me, postbox: postbox)
+// data of the first version, which had no accounts
+let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+var oldProfile = FlashgramLocalProfile(); oldProfile.title = "Old"; oldProfile.phone = "1"
+try! JSONEncoder().encode(["\(other.toInt64())": oldProfile]).write(to: support.appendingPathComponent("flashgram-profiles.json"))
+UserDefaults.standard.set(NSNumber(value: Int64(55)), forKey: "flashgram.localStars")
+flashgramSetCurrentAccount(me)
+expect(flashgramLocalProfile(other)?.phone, "1", "old profile moved"); expect(flashgramLocalBalance(accountPeerId: me, ton: false), 55, "old balance moved"); expect(UserDefaults.standard.object(forKey: "flashgram.localStars") == nil, true, "old key gone")
+flashgramSetCurrentAccount(other); expect(flashgramLocalProfile(other), nil, "profile of another account"); flashgramSetCurrentAccount(me)
 flashgramClearLocalData(accountPeerId: me)
 let file = TelegramMediaFile(fileId: MediaId(namespace: 0, id: 7))
 let gift = StarGift.Gift(id: 1, title: "Cake", file: file, price: 50)
