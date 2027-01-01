@@ -1,0 +1,1152 @@
+diff --git a/submodules/AccountContext/Sources/AccountContext.swift b/submodules/AccountContext/Sources/AccountContext.swift
+index 8af95e2d..52a47c49 100644
+--- a/submodules/AccountContext/Sources/AccountContext.swift
++++ b/submodules/AccountContext/Sources/AccountContext.swift
+@@ -1563,6 +1563,12 @@ public enum FlashgramScreen {
+     case gift(uid: String)
+ }
+ 
++/// Flashgram: what the card of a gift of this device leaves to Flashgram's own dialogs.
++public enum FlashgramGiftAction {
++    case transfer
++    case sell
++}
++
+ public protocol SharedAccountContext: AnyObject {
+     var sharedContainerPath: String { get }
+     var basePath: String { get }
+@@ -1795,6 +1801,8 @@ public protocol SharedAccountContext: AnyObject {
+     func makeStarsIntroScreen(context: AccountContext) -> ViewController
+     func makeWalletScreen(context: AccountContext, opensCollectibles: Bool) -> ViewController
+     func makeFlashgramScreen(context: AccountContext, screen: FlashgramScreen) -> ViewController
++    /// `completion` closes the card once the gift is gone and returns the screen under it; the result must be held.
++    func performFlashgramGiftAction(context: AccountContext, uid: String, action: FlashgramGiftAction, controller: ViewController, completion: @escaping () -> ViewController?) -> AnyObject
+     func makeWalletReceiveScreen(context: AccountContext, address: String) -> ViewController
+     func makeWalletReceiveScreen(context: AccountContext, address: String, isOwnWallet: Bool) -> ViewController
+     func makeWalletReceiveScreen(context: AccountContext, address: String, appeared: @escaping () -> Void) -> ViewController
+diff --git a/submodules/ChatListUI/Sources/FlashgramGifts.swift b/submodules/ChatListUI/Sources/FlashgramGifts.swift
+index b113acde..752bf410 100644
+--- a/submodules/ChatListUI/Sources/FlashgramGifts.swift
++++ b/submodules/ChatListUI/Sources/FlashgramGifts.swift
+@@ -26,29 +26,6 @@ private func flashgramAttributeName(_ attribute: StarGift.UniqueGift.Attribute)
+     }
+ }
+ 
+-/// The collectible as the emoji status a profile wears.
+-private func flashgramEmojiStatus(_ gift: StarGift.UniqueGift) -> PeerEmojiStatus? {
+-    var fileId: Int64?
+-    var patternFileId: Int64?
+-    var colors: (inner: Int32, outer: Int32, pattern: Int32, text: Int32)?
+-    for attribute in gift.attributes {
+-        switch attribute {
+-        case let .model(_, file, _, _):
+-            fileId = file.fileId.id
+-        case let .pattern(_, file, _):
+-            patternFileId = file.fileId.id
+-        case let .backdrop(_, _, innerColor, outerColor, patternColor, textColor, _):
+-            colors = (inner: innerColor, outer: outerColor, pattern: patternColor, text: textColor)
+-        case .originalInfo:
+-            break
+-        }
+-    }
+-    guard let fileId, let patternFileId, let colors else {
+-        return nil
+-    }
+-    return PeerEmojiStatus(content: .starGift(id: gift.id, fileId: fileId, title: "\(gift.title) #\(gift.number)", slug: gift.slug, patternFileId: patternFileId, innerColor: colors.inner, outerColor: colors.outer, patternColor: colors.pattern, textColor: colors.text), expirationDate: nil)
+-}
+-
+ private func flashgramCatalogue(_ context: AccountContext) -> Signal<[StarGift.Gift], NoError> {
+     return context.engine.payments.cachedStarGifts()
+     |> take(1)
+@@ -117,12 +94,6 @@ private func flashgramAttributes(context: AccountContext, giftId: Int64) -> Sign
+     }, [])
+ }
+ 
+-private func flashgramRandomLook(_ attributes: [StarGift.UniqueGift.Attribute]) -> [StarGift.UniqueGift.Attribute] {
+-    return [StarGift.UniqueGift.Attribute.AttributeType.model, .pattern, .backdrop].compactMap { type in
+-        return attributes.filter({ $0.attributeType == type }).randomElement()
+-    }
+-}
+-
+ private func flashgramParseNftLinks(_ text: String) -> [String] {
+     var slugs: [String] = []
+     for word in flashgramWords(text) {
+@@ -948,6 +919,70 @@ private func flashgramTransferGifts(context: AccountContext, host: FlashgramMenu
+     }
+ }
+ 
++/// Turns a local gift into local stars or GRAM.
++private func flashgramSellGift(context: AccountContext, host: FlashgramMenuHost, gift: FlashgramProfileGift, completion: @escaping () -> Void) {
++    let accountPeerId = context.account.peerId
++    let sell: (Int64, Bool) -> Void = { [weak host] amount, ton in
++        flashgramEnableLocalGifts()
++        flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: ton, value: (flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) ?? 0) + amount)
++        flashgramRemoveProfileGifts(uids: [gift.uid])
++        flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: ton ? .gram : .stars, amount: amount, title: "Продажа: \(flashgramGiftTitle(gift.gift))", date: flashgramNow(), removedGifts: [gift]))
++        context.starsContext?.load(force: true)
++        context.tonContext?.load(force: true)
++        completion()
++        host?.message("Готово. Сумма на локальном балансе, продажу можно отменить в «Истории операций».")
++    }
++    host.choose("Продать на этом устройстве", [
++        (title: "За звёзды…", isDestructive: false, action: { [weak host] in
++            host?.edit("Цена в звёздах", "Придёт на локальный баланс.", value: "", placeholder: "1000", limit: 12, apply: { text in
++                guard let amount = Int64(text), amount > 0 else {
++                    return "Введи целое число больше нуля."
++                }
++                sell(amount, false)
++                return nil
++            })
++        }),
++        (title: "За GRAM…", isDestructive: false, action: { [weak host] in
++            host?.edit("Цена в GRAM", "Придёт на локальный баланс.", value: "", placeholder: "1,5", limit: 24, apply: { text in
++                guard let amount = flashgramParseGram(text), amount > 0 else {
++                    return "Введи сумму больше нуля, например 1,5."
++                }
++                sell(amount, true)
++                return nil
++            })
++        })
++    ])
++}
++
++/// What the card of a local gift asks for, with the same dialogs as the gift's own screen. `completion` closes the card
++/// once the gift is gone and returns the screen under it. The result keeps the dialogs working and must be held.
++public func flashgramPerformGiftAction(context: AccountContext, uid: String, action: FlashgramGiftAction, controller: ViewController, completion: @escaping () -> ViewController?) -> AnyObject {
++    let host = FlashgramMenuHost(context: context)
++    host.attach(controller)
++    guard let gift = flashgramProfileGift(uid: uid) else {
++        host.message("Этого подарка больше нет в профиле.")
++        return host
++    }
++    let finished: () -> Void = { [weak host] in
++        if let next = completion() {
++            host?.attach(next)
++        }
++    }
++    switch action {
++    case .transfer:
++        host.run(context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: EnginePeer.Id(gift.ownerId))), next: { [weak host] owner in
++            guard let host, let owner else {
++                host?.message("Профиль ещё не загрузился. Попробуй ещё раз.")
++                return
++            }
++            flashgramTransferGifts(context: context, host: host, owner: owner, gifts: [gift], completion: finished)
++        })
++    case .sell:
++        flashgramSellGift(context: context, host: host, gift: gift, completion: finished)
++    }
++    return host
++}
++
+ /// One local gift with everything that can be done with it.
+ func flashgramGiftController(context: AccountContext, uid: String) -> ViewController {
+     let accountPeerId = context.account.peerId
+@@ -1056,28 +1091,21 @@ func flashgramGiftController(context: AccountContext, uid: String) -> ViewContro
+                 host?.setStatus("Улучшаю…")
+                 host?.run(flashgramAttributes(context: context, giftId: generic.id), next: { attributes in
+                     host?.setStatus("")
+-                    let unique = flashgramMakeLocalNft(from: generic, attributes: flashgramRandomLook(attributes), number: Int32.random(in: 1 ... 99999), ownerPeerId: ownerPeerId)
+-                    let upgraded = FlashgramProfileGift(accountPeerId: accountPeerId, ownerPeerId: ownerPeerId, gift: .unique(unique), date: flashgramNow(), senderPeerId: senderPeerId, text: gift.text)
+-                    flashgramRemoveProfileGifts(uids: [uid])
+-                    let added = flashgramAppendProfileGifts([upgraded])
+-                    flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: .gifts, amount: 0, title: "Улучшение: \(flashgramGiftTitle(.unique(unique)))", date: flashgramNow(), giftUids: added, removedGifts: [gift]))
+-                    host?.message("Готово: \(flashgramGiftTitle(.unique(unique))). Он в списке подарков этого профиля.")
++                    switch flashgramUpgradeGift(accountPeerId: accountPeerId, uid: uid, attributes: attributes, price: 0) {
++                    case let .success(upgraded):
++                        host?.message("Готово: \(flashgramGiftTitle(upgraded.gift)). Он в списке подарков этого профиля.")
++                    case .failure:
++                        host?.message("Этого подарка больше нет в профиле.")
++                    }
+                 })
+             })
+         case let .unique(unique):
+             rows.button("wear", "Надеть как статус", {
+                 withOwner { host, owner in
+-                    guard let emojiStatus = flashgramEmojiStatus(unique) else {
++                    guard flashgramWearGift(unique, peerId: ownerPeerId, title: owner.compactDisplayTitle) else {
+                         host.message("У этого NFT не хватает данных для статуса.")
+                         return
+                     }
+-                    flashgramUpdateLocalProfile(ownerPeerId, { profile in
+-                        var profile = profile
+-                        profile.title = owner.compactDisplayTitle
+-                        profile.emojiStatus = emojiStatus
+-                        profile.hidesEmojiStatus = nil
+-                        return profile
+-                    })
+                     host.message("Готово. Снять можно в оформлении профиля: «Эмодзи-статус».")
+                 }
+             })
+@@ -1091,35 +1119,9 @@ func flashgramGiftController(context: AccountContext, uid: String) -> ViewContro
+             }
+         })
+         rows.button("sell", "Продать…", { [weak host] in
+-            let sell: (Int64, Bool) -> Void = { amount, ton in
+-                flashgramEnableLocalGifts()
+-                flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: ton, value: (flashgramLocalBalance(accountPeerId: accountPeerId, ton: ton) ?? 0) + amount)
+-                flashgramRemoveProfileGifts(uids: [uid])
+-                flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: ton ? .gram : .stars, amount: amount, title: "Продажа: \(flashgramGiftTitle(gift.gift))", date: flashgramNow(), removedGifts: [gift]))
+-                context.starsContext?.load(force: true)
+-                context.tonContext?.load(force: true)
+-                host?.message("Готово. Сумма на локальном балансе, продажу можно отменить в «Истории операций».")
++            if let host {
++                flashgramSellGift(context: context, host: host, gift: gift, completion: {})
+             }
+-            host?.choose("Продать на этом устройстве", [
+-                (title: "За звёзды…", isDestructive: false, action: {
+-                    host?.edit("Цена в звёздах", "Придёт на локальный баланс.", value: "", placeholder: "1000", limit: 12, apply: { text in
+-                        guard let amount = Int64(text), amount > 0 else {
+-                            return "Введи целое число больше нуля."
+-                        }
+-                        sell(amount, false)
+-                        return nil
+-                    })
+-                }),
+-                (title: "За GRAM…", isDestructive: false, action: {
+-                    host?.edit("Цена в GRAM", "Придёт на локальный баланс.", value: "", placeholder: "1,5", limit: 24, apply: { text in
+-                        guard let amount = flashgramParseGram(text), amount > 0 else {
+-                            return "Введи сумму больше нуля, например 1,5."
+-                        }
+-                        sell(amount, true)
+-                        return nil
+-                    })
+-                })
+-            ])
+         })
+         rows.destructive("remove", "Удалить", { [weak host] in
+             host?.confirm("Удалить локальный подарок?", "Удалить", {
+diff --git a/submodules/ChatListUI/Sources/FlashgramMenu.swift b/submodules/ChatListUI/Sources/FlashgramMenu.swift
+index e0ddbfd1..d46c6346 100644
+--- a/submodules/ChatListUI/Sources/FlashgramMenu.swift
++++ b/submodules/ChatListUI/Sources/FlashgramMenu.swift
+@@ -164,6 +164,11 @@ final class FlashgramMenuHost {
+         self.disposable.dispose()
+     }
+ 
++    /// Shows the dialogs on a screen that is not one of Flashgram's.
++    func attach(_ controller: ViewController) {
++        self.controller = controller
++    }
++
+     var accountPeerId: EnginePeer.Id {
+         return self.context.account.peerId
+     }
+diff --git a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+index 1a1e3970..2d3cd47b 100644
+--- a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
++++ b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+@@ -106,6 +106,8 @@ private func flashgramGuideController(context: AccountContext) -> ViewController
+         ("Рейтинг", "Задай баллы или уровень от −1, границы посчитаются сами. Начисление добавит баллы позже: укажи их число и срок. «Вернуть рейтинг Telegram» убирает всё сразу."),
+         ("Подарки себе и другим", "«Подарки и NFT» → «Добавить себе» или «Отправить подарок». Выбери обычный подарок, NFT по ссылке или создай NFT с моделью, фоном, узором и номером. Можно указать отправителя, подпись, дату, количество, интервал, владельца NFT и сумму, которая спишется с локального баланса."),
+         ("Отложенные подарки", "Будущая дата откладывает подарок. Он появится, пока приложение открыто, или сразу после следующего запуска. Очередь видна в «Истории операций»: там можно доставить сейчас, изменить получателя, отправителя, дату и подпись или убрать."),
++        ("Карточка подарка", "Нажми на локальный подарок в профиле или в чате. В карточке работают «Улучшить» за локальные звёзды, «Передать», «Надеть», «Продать», скрытие, а в меню «…» — закрепление, изменение и удаление."),
++        ("Эффекты Premium", "Долгое нажатие на кнопку отправки открывает эффекты, в том числе Premium. Без подписки Premium-эффект видишь только ты, собеседник получит обычное сообщение."),
+         ("Серия подарков", "Задай количество до 500 и интервал. В «Истории операций» видно, сколько пришло и когда следующий, там же серию можно остановить."),
+         ("Покупка в магазине Telegram", "Пока задан локальный баланс, подарок из магазина Telegram или с перепродажи покупается за него и появляется только у тебя. С настоящим балансом покупка настоящая. Все остальные оплаты в Telegram всегда настоящие."),
+         ("Крафт", "Из 2–4 своих локальных подарков получается NFT или неудача: каждый подарок даёт 20 % шанса. Из каталога крафт всегда удачный."),
+diff --git a/submodules/ChatSendMessageActionUI/Sources/ChatSendMessageContextScreen.swift b/submodules/ChatSendMessageActionUI/Sources/ChatSendMessageContextScreen.swift
+index 3f74df21..91ad0893 100644
+--- a/submodules/ChatSendMessageActionUI/Sources/ChatSendMessageContextScreen.swift
++++ b/submodules/ChatSendMessageActionUI/Sources/ChatSendMessageContextScreen.swift
+@@ -882,19 +882,8 @@ final class ChatSendMessageContextScreenComponent: Component {
+                         animationCache: component.context.animationCache,
+                         presentationData: presentationData,
+                         items: reactionItems.map { item in
+-                            var icon: EmojiPagerContentComponent.Item.Icon = .none
+-                            if !component.isPremium, case let .custom(sourceEffectId) = item.reaction.rawValue, let availableMessageEffects = component.availableMessageEffects {
+-                                for messageEffect in availableMessageEffects.messageEffects {
+-                                    if messageEffect.id == sourceEffectId || messageEffect.effectSticker.fileId.id == sourceEffectId {
+-                                        if messageEffect.isPremium {
+-                                            icon = .locked
+-                                        }
+-                                        break
+-                                    }
+-                                }
+-                            }
+-                            
+-                            return ReactionContextItem.reaction(item: item, icon: icon)
++                            // Flashgram: a Premium effect can be chosen without Premium, it is played on this device only.
++                            return ReactionContextItem.reaction(item: item, icon: .none)
+                         },
+                         selectedItems: Set(),
+                         title: presentationData.strings.Chat_MessageEffectMenu_TitleAddEffect,
+diff --git a/submodules/ReactionSelectionNode/Sources/ReactionContextNode.swift b/submodules/ReactionSelectionNode/Sources/ReactionContextNode.swift
+index 825c2b31..af6a1fa2 100644
+--- a/submodules/ReactionSelectionNode/Sources/ReactionContextNode.swift
++++ b/submodules/ReactionSelectionNode/Sources/ReactionContextNode.swift
+@@ -1983,16 +1983,11 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
+                                             }
+                                             
+                                             let icon: EmojiPagerContentComponent.Item.Icon
++                                            // Flashgram: a Premium effect can be chosen without Premium, it is played on this device only.
+                                             if i == 0 {
+-                                                if !hasPremium && item.isPremium {
+-                                                    icon = .locked
+-                                                } else {
+-                                                    icon = .none
+-                                                }
++                                                icon = .none
+                                             } else {
+-                                                if !hasPremium && item.isPremium {
+-                                                    icon = .locked
+-                                                } else if let staticIcon = item.staticIcon {
++                                                if let staticIcon = item.staticIcon {
+                                                     icon = .customFile(staticIcon)
+                                                 } else {
+                                                     icon = .text(item.emoticon)
+@@ -2350,16 +2345,11 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
+                                         }
+                                         
+                                         let icon: EmojiPagerContentComponent.Item.Icon
++                                        // Flashgram: a Premium effect can be chosen without Premium, it is played on this device only.
+                                         if i == 0 {
+-                                            if !hasPremium && item.isPremium {
+-                                                icon = .locked
+-                                            } else {
+-                                                icon = .none
+-                                            }
++                                            icon = .none
+                                         } else {
+-                                            if !hasPremium && item.isPremium {
+-                                                icon = .locked
+-                                            } else if let staticIcon = item.staticIcon {
++                                            if let staticIcon = item.staticIcon {
+                                                 icon = .customFile(staticIcon)
+                                             } else {
+                                                 icon = .text(item.emoticon)
+diff --git a/submodules/TelegramCore/Sources/Flashgram/FlashgramEffects.swift b/submodules/TelegramCore/Sources/Flashgram/FlashgramEffects.swift
+new file mode 100644
+index 00000000..32d69570
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Flashgram/FlashgramEffects.swift
+@@ -0,0 +1,21 @@
++import Foundation
++import Postbox
++
++/// Flashgram: without Telegram Premium the server refuses a message with a Premium effect. Such an effect stays on this
++/// device: it is played here, and the message goes out without it. Other effects are sent as usual.
++func flashgramOutgoingAttributes(_ attributes: [MessageAttribute], hasPremium: Bool, isPremiumEffect: (Int64) -> Bool) -> [MessageAttribute] {
++    return attributes.map { attribute -> MessageAttribute in
++        guard let effect = attribute as? EffectMessageAttribute else {
++            return attribute
++        }
++        return EffectMessageAttribute(id: effect.id, isLocal: !hasPremium && isPremiumEffect(effect.id))
++    }
++}
++
++/// The server's version of a sent message knows nothing about an effect of this device.
++func flashgramKeepingLocalEffect(_ attributes: [MessageAttribute], of message: Message) -> [MessageAttribute] {
++    guard let effect = message.attributes.first(where: { ($0 as? EffectMessageAttribute)?.isLocal == true }), !attributes.contains(where: { $0 is EffectMessageAttribute }) else {
++        return attributes
++    }
++    return attributes + [effect]
++}
+diff --git a/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift b/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift
+index 1bb37252..c9fa1be6 100644
+--- a/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift
++++ b/submodules/TelegramCore/Sources/Flashgram/FlashgramLocalData.swift
+@@ -609,32 +609,37 @@ func flashgramProfileGiftStates(accountPeerId: PeerId, ownerPeerId: PeerId, filt
+         }
+     }
+     return (gifts.filter { $0.isPinned } + gifts.filter { !$0.isPinned }).map { item in
+-        return ProfileGiftsContext.State.StarGift(
+-            gift: item.gift,
+-            reference: nil,
+-            fromPeer: item.senderId.flatMap { peers[PeerId($0)] },
+-            date: item.date,
+-            text: item.text,
+-            entities: nil,
+-            nameHidden: false,
+-            savedToProfile: true,
+-            pinnedToTop: false,
+-            convertStars: nil,
+-            canUpgrade: false,
+-            canExportDate: nil,
+-            upgradeStars: nil,
+-            transferStars: nil,
+-            canTransferDate: nil,
+-            canResaleDate: nil,
+-            collectionIds: nil,
+-            prepaidUpgradeHash: nil,
+-            upgradeSeparate: false,
+-            dropOriginalDetailsStars: nil,
+-            number: nil,
+-            isRefunded: false,
+-            canCraftAt: nil
+-        )
+-    }
++        return flashgramProfileGiftState(item, fromPeer: item.senderId.flatMap { peers[PeerId($0)] })
++    }
++}
++
++/// A local gift as an entry of the native grid.
++public func flashgramProfileGiftState(_ item: FlashgramProfileGift, fromPeer: EnginePeer?) -> ProfileGiftsContext.State.StarGift {
++    return ProfileGiftsContext.State.StarGift(
++        gift: item.gift,
++        reference: nil,
++        fromPeer: fromPeer,
++        date: item.date,
++        text: item.text,
++        entities: nil,
++        nameHidden: false,
++        savedToProfile: !item.isHidden,
++        pinnedToTop: false,
++        convertStars: nil,
++        canUpgrade: false,
++        canExportDate: nil,
++        upgradeStars: nil,
++        transferStars: nil,
++        canTransferDate: nil,
++        canResaleDate: nil,
++        collectionIds: nil,
++        prepaidUpgradeHash: nil,
++        upgradeSeparate: false,
++        dropOriginalDetailsStars: nil,
++        number: nil,
++        isRefunded: false,
++        canCraftAt: nil
++    )
+ }
+ 
+ /// The local gift behind an entry of the native grid; nil for a real one.
+@@ -647,6 +652,98 @@ public func flashgramProfileGift(_ state: ProfileGiftsContext.State.StarGift, ac
+     })
+ }
+ 
++/// The local gift whose card in a chat the message is; nil when that gift is gone: removed, sold, given away or upgraded.
++public func flashgramProfileGift(cardId: EngineMessage.Id, gift: StarGift, date: Int32, accountPeerId: PeerId) -> FlashgramProfileGift? {
++    guard let operation = flashgramLoadOperations(accountPeerId: accountPeerId).first(where: { $0.messageIds.contains(cardId) }) else {
++        return nil
++    }
++    let gifts = operation.giftUids.compactMap { flashgramProfileGift(uid: $0) }
++    return gifts.first(where: { $0.gift == gift && $0.date == date }) ?? (operation.messageIds.count == 1 ? gifts.first : nil)
++}
++
++public enum FlashgramUpgradeError: Error {
++    /// The gift is no longer there or is a collectible already.
++    case gone
++    case noBalance
++    case notEnough(balance: Int64)
++}
++
++/// A random model, pattern and backdrop.
++public func flashgramRandomLook(_ attributes: [StarGift.UniqueGift.Attribute]) -> [StarGift.UniqueGift.Attribute] {
++    return [StarGift.UniqueGift.Attribute.AttributeType.model, .pattern, .backdrop].compactMap { type in
++        return attributes.filter({ $0.attributeType == type }).randomElement()
++    }
++}
++
++/// Makes a collectible out of a local gift; `price` is taken from the local stars. It can be undone like any operation.
++public func flashgramUpgradeGift(accountPeerId: PeerId, uid: String, attributes: [StarGift.UniqueGift.Attribute], price: Int64) -> Result<FlashgramProfileGift, FlashgramUpgradeError> {
++    guard let gift = flashgramProfileGift(uid: uid), case let .generic(generic) = gift.gift else {
++        return .failure(.gone)
++    }
++    if price > 0 {
++        guard let balance = flashgramLocalBalance(accountPeerId: accountPeerId, ton: false) else {
++            return .failure(.noBalance)
++        }
++        guard balance >= price else {
++            return .failure(.notEnough(balance: balance))
++        }
++        flashgramSetLocalBalance(accountPeerId: accountPeerId, ton: false, value: balance - price)
++    }
++    let now = Int32(Date().timeIntervalSince1970)
++    let ownerPeerId = PeerId(gift.ownerId)
++    let unique = flashgramMakeLocalNft(from: generic, attributes: flashgramRandomLook(attributes), number: Int32.random(in: 1 ... 99999), ownerPeerId: ownerPeerId)
++    var upgraded = FlashgramProfileGift(accountPeerId: accountPeerId, ownerPeerId: ownerPeerId, gift: .unique(unique), date: now, senderPeerId: gift.senderId.flatMap { PeerId($0) }, text: gift.text)
++    upgraded.isPinned = gift.isPinned
++    upgraded.isHidden = gift.isHidden
++    flashgramRemoveProfileGifts(uids: [uid])
++    let added = flashgramAppendProfileGifts([upgraded])
++    flashgramAddOperation(FlashgramOperation(accountPeerId: accountPeerId, kind: .gifts, amount: -price, title: "Улучшение: \(flashgramGiftTitle(.unique(unique)))", date: now, giftUids: added, removedGifts: [gift]))
++    return .success(added.first.flatMap { flashgramProfileGift(uid: $0) } ?? upgraded)
++}
++
++/// How a collectible looks as an emoji status; nil when it has no model, pattern or backdrop.
++public func flashgramEmojiStatus(_ gift: StarGift.UniqueGift) -> PeerEmojiStatus? {
++    var fileId: Int64?
++    var patternFileId: Int64?
++    var colors: (inner: Int32, outer: Int32, pattern: Int32, text: Int32)?
++    for attribute in gift.attributes {
++        switch attribute {
++        case let .model(_, file, _, _):
++            fileId = file.fileId.id
++        case let .pattern(_, file, _):
++            patternFileId = file.fileId.id
++        case let .backdrop(_, _, innerColor, outerColor, patternColor, textColor, _):
++            colors = (inner: innerColor, outer: outerColor, pattern: patternColor, text: textColor)
++        case .originalInfo:
++            break
++        }
++    }
++    guard let fileId, let patternFileId, let colors else {
++        return nil
++    }
++    return PeerEmojiStatus(content: .starGift(id: gift.id, fileId: fileId, title: "\(gift.title) #\(gift.number)", slug: gift.slug, patternFileId: patternFileId, innerColor: colors.inner, outerColor: colors.outer, patternColor: colors.pattern, textColor: colors.text), expirationDate: nil)
++}
++
++/// Puts the collectible next to the name of a profile on this device, or takes it off when `gift` is nil.
++public func flashgramWearGift(_ gift: StarGift.UniqueGift?, peerId: PeerId, title: String) -> Bool {
++    let emojiStatus = gift.flatMap { flashgramEmojiStatus($0) }
++    if gift != nil && emojiStatus == nil {
++        return false
++    }
++    flashgramUpdateLocalProfile(peerId, { profile in
++        var profile = profile
++        if !title.isEmpty {
++            profile.title = title
++        }
++        profile.emojiStatus = emojiStatus
++        if emojiStatus != nil {
++            profile.hidesEmojiStatus = nil
++        }
++        return profile
++    })
++    return true
++}
++
+ /// A real gift of the account that is not shown on this device.
+ public struct FlashgramHiddenGift: Codable, Equatable {
+     public var accountId: Int64
+diff --git a/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift b/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
+index 3c5082c5..6ccf9e6f 100644
+--- a/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
++++ b/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
+@@ -1109,6 +1109,12 @@ func enqueueMessages(transaction: Transaction, account: Account, peerId: PeerId,
+                     }
+                     
+                     attributes.append(contentsOf: outgoingMessageAttributes(requestedAttributes: requestedAttributes, isSecretChat: peer is TelegramSecretChat, peerAutoremoveTimeout: peerAutoremoveTimeout))
++                    if attributes.contains(where: { $0 is EffectMessageAttribute }) {
++                        let messageEffects = _internal_cachedAvailableMessageEffects(transaction: transaction)?.messageEffects ?? []
++                        attributes = flashgramOutgoingAttributes(attributes, hasPremium: transaction.getPeer(account.peerId)?.isPremium == true, isPremiumEffect: { id in
++                            return messageEffects.contains(where: { $0.id == id && $0.isPremium })
++                        })
++                    }
+ 
+                     if let replyToMessageId = replyToMessageId {
+                         var threadMessageId: MessageId?
+diff --git a/submodules/TelegramCore/Sources/State/ApplyUpdateMessage.swift b/submodules/TelegramCore/Sources/State/ApplyUpdateMessage.swift
+index f99d09bd..5c8220f7 100644
+--- a/submodules/TelegramCore/Sources/State/ApplyUpdateMessage.swift
++++ b/submodules/TelegramCore/Sources/State/ApplyUpdateMessage.swift
+@@ -257,7 +257,7 @@ func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, mes
+             
+             if let apiMessage = apiMessage, let apiMessagePeerId = apiMessage.peerId, let updatedMessage = StoreMessage(apiMessage: apiMessage, accountPeerId: accountPeerId, peerIsForum: transaction.getPeer(apiMessagePeerId)?.isForumOrMonoForum ?? false, namespace: namespace) {
+                 media = updatedMessage.media
+-                attributes = updatedMessage.attributes
++                attributes = flashgramKeepingLocalEffect(updatedMessage.attributes, of: currentMessage)
+                 text = updatedMessage.text
+                 forwardInfo = updatedMessage.forwardInfo
+                 threadId = updatedMessage.threadId
+@@ -637,7 +637,7 @@ func applyUpdateGroupMessages(postbox: Postbox, stateManager: AccountStateManage
+                 let text: String
+  
+                 media = updatedMessage.media
+-                attributes = updatedMessage.attributes
++                attributes = flashgramKeepingLocalEffect(updatedMessage.attributes, of: currentMessage)
+                 text = updatedMessage.text
+                 
+                 var storeForwardInfo: StoreMessageForwardInfo?
+diff --git a/submodules/TelegramCore/Sources/State/PendingMessageManager.swift b/submodules/TelegramCore/Sources/State/PendingMessageManager.swift
+index a3ff5108..9f6f83bc 100644
+--- a/submodules/TelegramCore/Sources/State/PendingMessageManager.swift
++++ b/submodules/TelegramCore/Sources/State/PendingMessageManager.swift
+@@ -1528,7 +1528,7 @@ public final class PendingMessageManager {
+                     }
+                     
+                     var messageEffectId: Int64?
+-                    if let messageEffect {
++                    if let messageEffect, !messageEffect.isLocal {
+                         flags |= 1 << 18
+                         messageEffectId = messageEffect.id
+                     }
+@@ -1908,7 +1908,7 @@ public final class PendingMessageManager {
+                         }
+                     
+                         var messageEffectId: Int64?
+-                        if let messageEffect {
++                        if let messageEffect, !messageEffect.isLocal {
+                             flags |= 1 << 18
+                             messageEffectId = messageEffect.id
+                         }
+@@ -1985,7 +1985,7 @@ public final class PendingMessageManager {
+                         }
+                     
+                         var messageEffectId: Int64?
+-                        if let messageEffect {
++                        if let messageEffect, !messageEffect.isLocal {
+                             flags |= 1 << 18
+                             messageEffectId = messageEffect.id
+                         }
+diff --git a/submodules/TelegramCore/Sources/SyncCore/SyncCore_EffectMessageAttribute.swift b/submodules/TelegramCore/Sources/SyncCore/SyncCore_EffectMessageAttribute.swift
+index a372696a..25195a80 100644
+--- a/submodules/TelegramCore/Sources/SyncCore/SyncCore_EffectMessageAttribute.swift
++++ b/submodules/TelegramCore/Sources/SyncCore/SyncCore_EffectMessageAttribute.swift
+@@ -4,15 +4,21 @@ import Postbox
+ public class EffectMessageAttribute: MessageAttribute {
+     public let id: Int64
+     
+-    public init(id: Int64) {
++    /// Flashgram: the effect is played on this device only, the message is sent without it.
++    public let isLocal: Bool
++    
++    public init(id: Int64, isLocal: Bool = false) {
+         self.id = id
++        self.isLocal = isLocal
+     }
+     
+     required public init(decoder: PostboxDecoder) {
+         self.id = decoder.decodeInt64ForKey("id", orElse: 0)
++        self.isLocal = decoder.decodeInt32ForKey("local", orElse: 0) != 0
+     }
+     
+     public func encode(_ encoder: PostboxEncoder) {
+         encoder.encodeInt64(self.id, forKey: "id")
++        encoder.encodeInt32(self.isLocal ? 1 : 0, forKey: "local")
+     }
+ }
+diff --git a/submodules/TelegramUI/Components/AvatarEditorScreen/Sources/AvatarEditorScreen.swift b/submodules/TelegramUI/Components/AvatarEditorScreen/Sources/AvatarEditorScreen.swift
+index 1a11514a..2f4a0760 100644
+--- a/submodules/TelegramUI/Components/AvatarEditorScreen/Sources/AvatarEditorScreen.swift
++++ b/submodules/TelegramUI/Components/AvatarEditorScreen/Sources/AvatarEditorScreen.swift
+@@ -8,6 +8,7 @@ import ViewControllerComponent
+ import ComponentDisplayAdapters
+ import TelegramPresentationData
+ import AccountContext
++import PresentationDataUtils
+ import TelegramCore
+ import MultilineTextComponent
+ import EmojiStatusComponent
+@@ -1394,24 +1395,24 @@ final class AvatarEditorScreenComponent: Component {
+             return availableSize
+         }
+         
+-        private func presentPremiumToast() {
+-            guard let environment = self.environment, let component = self.component, let state = self.state, let parentController = environment.controller() else {
++        /// Flashgram: without Premium the avatar can still be set as an ordinary photo.
++        private func offerStaticPhoto() {
++            guard let environment = self.environment, let component = self.component, let parentController = environment.controller() else {
+                 return
+             }
+             HapticFeedback().impact(.light)
+             
+-            var text: String = environment.strings.AvatarEditor_PremiumNeeded_Background
+-            if let selectedFile = state.selectedFile {
+-                if selectedFile.isSticker {
+-                    text = environment.strings.AvatarEditor_PremiumNeeded_Sticker
+-                }
+-            }
+-            let controller = premiumAlertController(
++            parentController.present(textAlertController(
+                 context: component.context,
+-                parentController: parentController,
+-                text: text
+-            )
+-            parentController.present(controller, in: .window(.root))
++                title: "Использовать фото в Telegram?",
++                text: "Будет установлено статичное изображение без анимации.",
++                actions: [
++                    TextAlertAction(type: .genericAction, title: environment.strings.Common_Cancel, action: {}),
++                    TextAlertAction(type: .defaultAction, title: "Установить", action: { [weak self] in
++                        self?.complete(isStatic: true)
++                    })
++                ]
++            ), in: .window(.root))
+         }
+         
+         private func isPremiumRequired() -> Bool {
+@@ -1432,13 +1433,13 @@ final class AvatarEditorScreenComponent: Component {
+         }
+         
+         private let queue = Queue()
+-        func complete() {
++        func complete(isStatic: Bool = false) {
+             guard let state = self.state, let file = state.selectedFile, let controller = self.controller?() else {
+                 return
+             }
+             
+-            if self.isPremiumRequired() {
+-                self.presentPremiumToast()
++            if !isStatic && self.isPremiumRequired() {
++                self.offerStaticPhoto()
+                 return
+             }
+             
+@@ -1568,7 +1569,7 @@ final class AvatarEditorScreenComponent: Component {
+                         }
+                     }, opaque: false)!
+                     
+-                    if entity.isAnimated {
++                    if entity.isAnimated && !isStatic {
+                         let markup: UploadPeerPhotoMarkup
+                         if stickerPackId != 0 {
+                             markup = .sticker(packReference: .id(id: stickerPackId, accessHash: stickerPackAccessHash), fileId: fileId, backgroundColors: backgroundColors)
+diff --git a/submodules/TelegramUI/Components/EntityKeyboard/Sources/EmojiPagerContentSignals.swift b/submodules/TelegramUI/Components/EntityKeyboard/Sources/EmojiPagerContentSignals.swift
+index c7b08f6f..0e0fd441 100644
+--- a/submodules/TelegramUI/Components/EntityKeyboard/Sources/EmojiPagerContentSignals.swift
++++ b/submodules/TelegramUI/Components/EntityKeyboard/Sources/EmojiPagerContentSignals.swift
+@@ -2262,16 +2262,11 @@ public extension EmojiPagerContentComponent {
+                         }
+                         
+                         let icon: EmojiPagerContentComponent.Item.Icon
++                        // Flashgram: a Premium effect can be chosen without Premium, it is played on this device only.
+                         if i == 0 {
+-                            if !hasPremium && item.isPremium {
+-                                icon = .locked
+-                            } else {
+-                                icon = .none
+-                            }
++                            icon = .none
+                         } else {
+-                            if !hasPremium && item.isPremium {
+-                                icon = .locked
+-                            } else if let staticIcon = item.staticIcon {
++                            if let staticIcon = item.staticIcon {
+                                 icon = .customFile(staticIcon)
+                             } else {
+                                 icon = .text(item.emoticon)
+diff --git a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewScreen.swift b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewScreen.swift
+index a6a0e889..f2e6317e 100644
+--- a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewScreen.swift
++++ b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewScreen.swift
+@@ -481,6 +481,28 @@ private final class GiftViewSheetContent: CombinedComponent {
+         
+         private let animateOut: ActionSlot<Action<()>>
+         
++        // Flashgram: the card is about a gift of this device, which the server does not know. The gift itself can be
++        // gone by now: removed, sold, given away or upgraded.
++        let flashgramIsLocal: Bool
++        private var flashgramGiftUid: String?
++        private var flashgramDialogs: AnyObject?
++        
++        var flashgramGift: FlashgramProfileGift? {
++            return self.flashgramGiftUid.flatMap { flashgramProfileGift(uid: $0) }
++        }
++        
++        var flashgramIsMine: Bool {
++            return self.flashgramGift?.ownerId == self.context.account.peerId.toInt64()
++        }
++        
++        /// What the upgrade of a local gift of the own profile costs in local stars; nil when it cannot be upgraded.
++        var flashgramUpgradePrice: Int64? {
++            guard let localGift = self.flashgramGift, localGift.ownerId == self.context.account.peerId.toInt64(), case let .generic(gift) = localGift.gift else {
++                return nil
++            }
++            return self.effectiveUpgradePrice?.stars ?? gift.upgradeStars ?? self.starGiftsMap[gift.id]?.upgradeStars
++        }
++        
+         init(
+             context: AccountContext,
+             subject: GiftViewScreen.Subject,
+@@ -489,6 +511,17 @@ private final class GiftViewSheetContent: CombinedComponent {
+         ) {
+             self.context = context
+             self.subject = subject
++            
++            var localGift: FlashgramProfileGift?
++            var isLocalCard = false
++            if case let .profileGift(peerId, gift) = subject {
++                localGift = flashgramProfileGift(gift, accountPeerId: context.account.peerId, ownerPeerId: peerId)
++            } else if case let .message(message) = subject, message.id.namespace == Namespaces.Message.Local, let arguments = subject.arguments {
++                isLocalCard = true
++                localGift = flashgramProfileGift(cardId: message.id, gift: arguments.gift, date: arguments.date, accountPeerId: context.account.peerId)
++            }
++            self.flashgramIsLocal = isLocalCard || localGift != nil
++            self.flashgramGiftUid = localGift?.uid
+             self.animateOut = animateOut
+             self.getController = getController
+             
+@@ -598,7 +631,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+                     if let releasedBy = gift.releasedBy {
+                         peerIds.append(releasedBy)
+                     }
+-                    if arguments.canUpgrade || arguments.upgradeStars != nil || arguments.prepaidUpgradeHash != nil {
++                    if arguments.canUpgrade || arguments.upgradeStars != nil || arguments.prepaidUpgradeHash != nil || self.flashgramIsMine {
+                         self.upgradePreviewDisposable.add((context.engine.payments.starGiftUpgradePreview(giftId: gift.id)
+                         |> deliverOnMainQueue).start(next: { [weak self] upgradePreview in
+                             guard let self, let upgradePreview else {
+@@ -964,6 +997,10 @@ private final class GiftViewSheetContent: CombinedComponent {
+         }
+         
+         func isMyWalletGift(_ gift: StarGift.UniqueGift) -> Bool {
++            // Flashgram: a local gift is in no wallet, whatever address it shows.
++            if self.flashgramIsLocal {
++                return false
++            }
+             return isUniqueGiftOwnedByMyWallet(context: self.context, gift: gift)
+         }
+         
+@@ -1016,6 +1053,9 @@ private final class GiftViewSheetContent: CombinedComponent {
+         }
+ 
+         var canDeleteGift: Bool {
++            if self.flashgramIsLocal {
++                return self.flashgramGift != nil
++            }
+             guard let arguments = self.subject.arguments, arguments.reference != nil, case let .generic(gift) = arguments.gift, gift.availability == nil else {
+                 return false
+             }
+@@ -1034,6 +1074,109 @@ private final class GiftViewSheetContent: CombinedComponent {
+             return arguments.incoming || arguments.peerId == self.context.account.peerId
+         }
+ 
++        /// Flashgram: the dialogs for giving a local gift away and selling it.
++        private func performFlashgramAction(_ action: FlashgramGiftAction) {
++            guard let controller = self.getController() as? GiftViewScreen else {
++                return
++            }
++            controller.dismissAllTooltips()
++            self.flashgramDialogs = self.context.sharedContext.performFlashgramGiftAction(context: self.context, uid: self.flashgramGiftUid ?? "", action: action, controller: controller, completion: { [weak controller] in
++                guard let controller else {
++                    return nil
++                }
++                let next = (controller.navigationController as? NavigationController)?.viewControllers.last(where: { $0 !== controller }) as? ViewController
++                controller.dismissAnimated()
++                return next
++            })
++        }
++        
++        private func presentFlashgramProblem(_ text: String) {
++            let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
++            self.getController()?.present(textAlertController(
++                context: self.context,
++                title: nil,
++                text: text,
++                actions: [
++                    TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})
++                ]
++            ), in: .window(.root))
++        }
++        
++        /// Flashgram: removes the local gift; nothing changes in Telegram.
++        private func deleteFlashgramGift(_ gift: FlashgramProfileGift) {
++            guard let controller = self.getController() as? GiftViewScreen else {
++                return
++            }
++            let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
++            controller.present(textAlertController(
++                context: self.context,
++                title: nil,
++                text: "Удалить локальный подарок? Подарки в Telegram останутся на месте.",
++                actions: [
++                    TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {}),
++                    TextAlertAction(type: .destructiveAction, title: presentationData.strings.Common_Delete, action: { [weak controller] in
++                        flashgramRemoveProfileGifts(uids: [gift.uid])
++                        controller?.dismissAnimated()
++                    })
++                ]
++            ), in: .window(.root))
++        }
++        
++        private func flashgramMenuItems(_ gift: FlashgramProfileGift) -> [ContextMenuItem] {
++            let uid = gift.uid
++            let item: (String, String, Bool, @escaping () -> Void) -> ContextMenuItem = { title, iconName, isDestructive, action in
++                return .action(ContextMenuActionItem(text: title, textColor: isDestructive ? .destructive : .primary, icon: { theme in
++                    return generateTintedImage(image: UIImage(bundleImageName: iconName), color: isDestructive ? theme.contextMenu.destructiveColor : theme.contextMenu.primaryColor)
++                }, action: { c, _ in
++                    c?.dismiss(completion: {
++                        action()
++                    })
++                }))
++            }
++            var items: [ContextMenuItem] = [
++                item(gift.isPinned ? "Открепить" : "Закрепить", gift.isPinned ? "Chat/Context Menu/Unpin" : "Chat/Context Menu/Pin", false, {
++                    flashgramUpdateProfileGift(uid: uid, { current in
++                        var current = current
++                        current.isPinned = !gift.isPinned
++                        return current
++                    })
++                }),
++                item(gift.isHidden ? "Показать в профиле" : "Скрыть из профиля", gift.isHidden ? "Peer Info/ShowIcon" : "Peer Info/HideIcon", false, { [weak self] in
++                    flashgramUpdateProfileGift(uid: uid, { current in
++                        var current = current
++                        current.isHidden = !gift.isHidden
++                        return current
++                    })
++                    self?.updated()
++                }),
++                item("Передать…", "Chat/Context Menu/Replace", false, { [weak self] in
++                    self?.performFlashgramAction(.transfer)
++                }),
++                item("Продать…", "Chat/Context Menu/PriceTag", false, { [weak self] in
++                    self?.performFlashgramAction(.sell)
++                })
++            ]
++            if case .unique = gift.gift {
++                items.append(item(self.context.sharedContext.currentPresentationData.with({ $0 }).strings.Gift_View_Context_Share, "Chat/Context Menu/Forward", false, { [weak self] in
++                    self?.shareGift()
++                }))
++            }
++            items.append(item("Изменить…", "Chat/Context Menu/Settings", false, { [weak self] in
++                guard let self, let controller = self.getController() as? GiftViewScreen, let navigationController = controller.navigationController as? NavigationController else {
++                    return
++                }
++                let screen = self.context.sharedContext.makeFlashgramScreen(context: self.context, screen: .gift(uid: uid))
++                controller.dismissAnimated()
++                Queue.mainQueue().after(0.4) {
++                    navigationController.pushViewController(screen)
++                }
++            }))
++            items.append(item("Удалить", "Chat/Context Menu/Delete", true, { [weak self] in
++                self?.deleteFlashgramGift(gift)
++            }))
++            return items
++        }
++
+         func deleteGift() {
+             guard let controller = self.getController() as? GiftViewScreen, let arguments = self.subject.arguments, let reference = arguments.reference else {
+                 return
+@@ -1095,7 +1238,16 @@ private final class GiftViewSheetContent: CombinedComponent {
+             }
+             
+             var isOnchain = false
+-            if case let .unique(gift) = arguments.gift, self.onchainProfileDisplayState(gift) != nil {
++            if self.flashgramIsLocal {
++                guard let uid = self.flashgramGiftUid else {
++                    return
++                }
++                flashgramUpdateProfileGift(uid: uid, { current in
++                    var current = current
++                    current.isHidden = !added
++                    return current
++                })
++            } else if case let .unique(gift) = arguments.gift, self.onchainProfileDisplayState(gift) != nil {
+                 isOnchain = true
+                 let profileGiftsContext = controller.profileGiftsContext
+                 let _ = (self.context.engine.payments.displayStarGift(peerId: added ? self.context.account.peerId : nil, slug: gift.slug)
+@@ -1929,6 +2081,10 @@ private final class GiftViewSheetContent: CombinedComponent {
+         }
+         
+         func transferGift() {
++            if self.flashgramIsLocal {
++                self.performFlashgramAction(.transfer)
++                return
++            }
+             // A listed lot is unlisted first: a fixed sale holds the NFT in its contract, and `isMyWalletGift` counts
+             // such a lot as the wallet's own, so this is checked before the wallet's transfer.
+             if let arguments = self.subject.arguments, case let .unique(gift) = arguments.gift, self.isMyListedOnchainSale(gift) {
+@@ -2010,6 +2166,10 @@ private final class GiftViewSheetContent: CombinedComponent {
+         }
+         
+         func resellGift(update: Bool = false) {
++            if self.flashgramIsLocal {
++                self.performFlashgramAction(.sell)
++                return
++            }
+             guard let arguments = self.subject.arguments, case let .unique(gift) = arguments.gift, let controller = self.getController() as? GiftViewScreen else {
+                 return
+             }
+@@ -2495,6 +2655,12 @@ private final class GiftViewSheetContent: CombinedComponent {
+             
+             let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
+             
++            if let localGift = self.flashgramGift {
++                let contextController = makeContextController(presentationData: presentationData, source: .reference(GiftViewContextReferenceContentSource(controller: controller, sourceView: sourceView)), items: .single(ContextController.Items(content: .list(self.flashgramMenuItems(localGift)))), gesture: nil)
++                controller.presentInGlobalOverlay(contextController)
++                return
++            }
++            
+             guard case let .unique(gift) = arguments.gift else {
+                 if self.canDeleteGift {
+                     let items: [ContextMenuItem] = [
+@@ -2701,6 +2867,11 @@ private final class GiftViewSheetContent: CombinedComponent {
+             self.inWearPreview = false
+             self.updated(transition: .spring(duration: 0.4))
+             
++            if self.flashgramIsLocal {
++                self.wearFlashgramGift(uniqueGift)
++                return
++            }
++            
+             if let arguments = self.subject.arguments, let peerId = arguments.peerId, peerId.namespace == Namespaces.Peer.CloudChannel {
+                 let _ = self.context.engine.peers.updatePeerStarGiftStatus(peerId: peerId, starGift: uniqueGift, expirationDate: nil).startStandalone()
+             } else {
+@@ -2710,11 +2881,22 @@ private final class GiftViewSheetContent: CombinedComponent {
+             let _ = ApplicationSpecificNotice.incrementStarGiftWearTips(accountManager: self.context.sharedContext.accountManager).startStandalone()
+         }
+         
++        /// Flashgram: the status of a local gift is shown on this device only.
++        private func wearFlashgramGift(_ gift: StarGift.UniqueGift?) {
++            let peerId = self.flashgramGift.flatMap { EnginePeer.Id($0.ownerId) } ?? self.context.account.peerId
++            let _ = flashgramWearGift(gift, peerId: peerId, title: self.peerMap[peerId]?.compactDisplayTitle ?? "")
++        }
++        
+         func commitTakeOff() {
+             self.pendingTakeOff = true
+             self.pendingWear = false
+             self.updated(transition: .spring(duration: 0.4))
+             
++            if self.flashgramIsLocal {
++                self.wearFlashgramGift(nil)
++                return
++            }
++            
+             if let arguments = self.subject.arguments, let peerId = arguments.peerId, peerId.namespace == Namespaces.Peer.CloudChannel {
+                 let _ = self.context.engine.peers.updatePeerEmojiStatus(peerId: peerId, fileId: nil, expirationDate: nil).startStandalone()
+             } else {
+@@ -2723,7 +2905,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+         }
+         
+         private func fetchUpgradeForm() {
+-            guard let reference = self.subject.arguments?.reference else {
++            guard !self.flashgramIsLocal, let reference = self.subject.arguments?.reference else {
+                 return
+             }
+             self.upgradeForm = nil
+@@ -2795,7 +2977,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+                 self.inUpgradePreview = true
+                 self.updated(transition: .spring(duration: 0.4))
+                 
+-                if let controller = self.getController() as? GiftViewScreen, self.upgradeForm != nil {
++                if let controller = self.getController() as? GiftViewScreen, self.upgradeForm != nil || self.flashgramIsLocal {
+                     controller.showBalance = true
+                 }
+             } else {
+@@ -2803,6 +2985,19 @@ private final class GiftViewSheetContent: CombinedComponent {
+                 
+                 self.inProgress = true
+                 self.updated()
++                
++                if self.flashgramIsLocal {
++                    // Without a connection Telegram waits for it silently.
++                    Queue.mainQueue().after(15.0) { [weak self] in
++                        guard let self, self.scheduledUpgradePreview else {
++                            return
++                        }
++                        self.scheduledUpgradePreview = false
++                        self.inProgress = false
++                        self.updated()
++                        self.presentFlashgramProblem("Не удалось загрузить улучшение. Проверь интернет и попробуй ещё раз.")
++                    }
++                }
+             }
+         }
+         
+@@ -3045,6 +3240,9 @@ private final class GiftViewSheetContent: CombinedComponent {
+                 return
+             }
+                         
++            // Flashgram: the collectible a local gift has just become.
++            var flashgramUpgraded: ProfileGiftsContext.State.StarGift?
++            
+             let proceed: (Int64?) -> Void = { [weak self, starsContext] formId in
+                 guard let self, let controller = self.getController() as? GiftViewScreen else {
+                     return
+@@ -3055,7 +3253,11 @@ private final class GiftViewSheetContent: CombinedComponent {
+                 controller.showBalance = false
+                 
+                 let upgradeGiftImpl: ((Int64?, Bool) -> Signal<ProfileGiftsContext.State.StarGift, UpgradeStarGiftError>)
+-                if let upgradeGift = controller.upgradeGift {
++                if let upgradedGift = flashgramUpgraded {
++                    upgradeGiftImpl = { _, _ in
++                        return .single(upgradedGift)
++                    }
++                } else if let upgradeGift = controller.upgradeGift {
+                     guard let reference = arguments.reference else {
+                         return
+                     }
+@@ -3125,7 +3327,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+                         }
+                     }
+                     
+-                    self.subject = .profileGift(peerId, result)
++                    self.subject = .profileGift(self.flashgramIsLocal ? self.context.account.peerId : peerId, result)
+                     self.updated(transition: .spring(duration: 0.4))
+                     
+                     Queue.mainQueue().after(2.5) {
+@@ -3162,7 +3364,26 @@ private final class GiftViewSheetContent: CombinedComponent {
+                 })
+             }
+             
+-            if let upgradeStars = arguments.upgradeStars, upgradeStars > 0 {
++            if self.flashgramIsLocal {
++                guard !self.inProgress, let price = self.flashgramUpgradePrice else {
++                    return
++                }
++                let problem: String
++                switch flashgramUpgradeGift(accountPeerId: self.context.account.peerId, uid: self.flashgramGiftUid ?? "", attributes: self.upgradePreview?.attributes ?? [], price: price) {
++                case let .success(upgraded):
++                    self.flashgramGiftUid = upgraded.uid
++                    flashgramUpgraded = flashgramProfileGiftState(upgraded, fromPeer: upgraded.senderId.flatMap { self.peerMap[EnginePeer.Id($0)] })
++                    proceed(nil)
++                    return
++                case .failure(.gone):
++                    problem = "Этого подарка больше нет в профиле."
++                case .failure(.noBalance):
++                    problem = "Сначала задай локальный баланс звёзд: Flashgram → «Деньги»."
++                case let .failure(.notEnough(balance)):
++                    problem = "Недостаточно звёзд для улучшения: нужно \(price), на локальном балансе \(balance)."
++                }
++                self.presentFlashgramProblem(problem)
++            } else if let upgradeStars = arguments.upgradeStars, upgradeStars > 0 {
+                 proceed(nil)
+             } else if let upgradeForm = self.upgradeForm, let price = upgradeForm.invoice.prices.first?.amount {
+                 if starsState.balance < StarsAmount(value: price, nanos: 0) {
+@@ -3838,9 +4059,14 @@ private final class GiftViewSheetContent: CombinedComponent {
+             if !canUpgrade, let gift = state.starGiftsMap[giftId], let _ = gift.upgradeStars {
+                 canUpgrade = true
+             }
++            
++            if state.flashgramIsLocal {
++                savedToProfile = state.flashgramGift.flatMap { !$0.isHidden } ?? true
++                canUpgrade = state.flashgramUpgradePrice != nil
++            }
+                                     
+             var originY: CGFloat = 0.0
+-            let displaysHeaderButtons = isMyOwnedUniqueGift || isMyHostedUniqueGift || isMyWalletGift || isChannelGift
++            let displaysHeaderButtons = isMyOwnedUniqueGift || isMyHostedUniqueGift || isMyWalletGift || isChannelGift || (uniqueGift != nil && state.flashgramIsMine)
+             let headerButtonHeight: CGFloat = 58.0
+             let headerButtonsBottomInset: CGFloat = 16.0
+                         
+@@ -5248,7 +5474,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+                                 canTransfer = false
+                             }
+                             canResell = false
+-                        } else if subject.arguments?.transferStars == nil && !isMyWalletGift {
++                        } else if subject.arguments?.transferStars == nil && !isMyWalletGift && !state.flashgramIsMine {
+                             canTransfer = false
+                         }
+                         
+@@ -5322,7 +5548,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+                                                     canWear = false
+                                                 }
+                                             } else {
+-                                                canWear = component.context.isPremium
++                                                canWear = component.context.isPremium || state.flashgramIsLocal
+                                             }
+                                             let _ = (ApplicationSpecificNotice.getStarGiftWearTips(accountManager: component.context.sharedContext.accountManager)
+                                                      |> deliverOnMainQueue).start(next: { [weak state] count in
+@@ -6092,7 +6318,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+                             ], spacing: 3.0)
+                         )
+                     )
+-                } else if !isChannelGift && !component.context.isPremium {
++                } else if !isChannelGift && !component.context.isPremium && !state.flashgramIsLocal {
+                     canWear = false
+                     buttonContent = AnyComponentWithIdentity(
+                         id: AnyHashable("wear_premium"),
+@@ -6203,7 +6429,7 @@ private final class GiftViewSheetContent: CombinedComponent {
+                 } else if let upgradeStars = state.effectiveUpgradePrice?.stars {
+                     let priceString = presentationStringsFormattedNumber(Int32(clamping: upgradeStars), environment.dateTimeFormat.groupingSeparator)
+                     upgradeString = strings.Gift_Upgrade_GiftUpgrade(" # \(priceString)").string
+-                } else if let upgradeForm = state.upgradeForm, let upgradeStars = upgradeForm.invoice.prices.first?.amount {
++                } else if let upgradeStars = state.flashgramUpgradePrice ?? state.upgradeForm?.invoice.prices.first?.amount {
+                     let priceString = presentationStringsFormattedNumber(Int32(clamping: upgradeStars), environment.dateTimeFormat.groupingSeparator)
+                     upgradeString = strings.Gift_Upgrade_UpgradeFor(" # \(priceString)").string
+                 }
+diff --git a/submodules/TelegramUI/Sources/SharedAccountContext.swift b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+index f2028f1e..c9720797 100644
+--- a/submodules/TelegramUI/Sources/SharedAccountContext.swift
++++ b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+@@ -4945,6 +4945,10 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+         return flashgramScreen(context: context, screen: screen)
+     }
+ 
++    public func performFlashgramGiftAction(context: AccountContext, uid: String, action: FlashgramGiftAction, controller: ViewController, completion: @escaping () -> ViewController?) -> AnyObject {
++        return flashgramPerformGiftAction(context: context, uid: uid, action: action, controller: controller, completion: completion)
++    }
++
+     public func makeWalletScreen(context: AccountContext, opensCollectibles: Bool) -> ViewController {
+         guard let walletContext = context.walletContext else {
+             fatalError()
