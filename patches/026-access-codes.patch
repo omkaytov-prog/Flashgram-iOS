@@ -1,0 +1,906 @@
+diff --git a/submodules/ChatListUI/Sources/FlashgramActivation.swift b/submodules/ChatListUI/Sources/FlashgramActivation.swift
+new file mode 100644
+index 00000000..c1656398
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/FlashgramActivation.swift
+@@ -0,0 +1,357 @@
++import Foundation
++import UIKit
++import CryptoKit
++import Security
++import Display
++import SwiftSignalKit
++import AccountContext
++import TelegramCore
++import TelegramPresentationData
++
++// Flashgram: asks the owner's bot for access and covers the app until there is some. The bot is asked with inline
++// queries: Telegram itself tells it which account is asking, nothing appears in the chats, and no other server is used.
++
++/// The bot's username; without it the app is open to everybody.
++private let flashgramAccessBot: String = ""
++/// Checks the bot's signatures; the key that makes them is not in the app.
++private let flashgramAccessPublicKey: String = "CdMB/32QtzYe7llwy2r7X8LkvbdX94mV7x+vlnmXHxU="
++
++var flashgramRequiresAccess: Bool {
++    return !flashgramAccessBot.isEmpty
++}
++
++private func flashgramIsSigned(_ text: Data, _ signature: Data) -> Bool {
++    guard let keyData = Data(base64Encoded: flashgramAccessPublicKey), let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData) else {
++        return false
++    }
++    return key.isValidSignature(signature, for: text)
++}
++
++/// A random mark of this device. It is in the keychain, so it outlives the app.
++private let flashgramDeviceMark: String = {
++    let query: [String: Any] = [
++        kSecClass as String: kSecClassGenericPassword,
++        kSecAttrService as String: "flashgram.access",
++        kSecAttrAccount as String: "device"
++    ]
++    var search = query
++    search[kSecReturnData as String] = true
++    var result: CFTypeRef?
++    if SecItemCopyMatching(search as CFDictionary, &result) == errSecSuccess, let data = result as? Data, let mark = String(data: data, encoding: .utf8), mark.count == 32 {
++        return mark
++    }
++    let defaultsKey = "flashgram.accessDevice"
++    let mark = UserDefaults.standard.string(forKey: defaultsKey) ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
++    UserDefaults.standard.set(mark, forKey: defaultsKey)
++    var insert = query
++    insert[kSecValueData as String] = Data(mark.utf8)
++    insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
++    let _ = SecItemAdd(insert as CFDictionary, nil)
++    return mark
++}()
++
++/// The licences of the accounts on this device. Used on the main queue.
++private final class FlashgramLicenses {
++    static let shared = FlashgramLicenses()
++
++    private let key = "flashgram.licenses"
++    private var licenses: [Int64: FlashgramLicense] = [:]
++
++    private init() {
++        for text in (UserDefaults.standard.dictionary(forKey: self.key) as? [String: String] ?? [:]).values {
++            if let license = FlashgramLicense(text, isSigned: flashgramIsSigned) {
++                self.licenses[license.accountId] = license
++            }
++        }
++    }
++
++    func license(_ context: AccountContext) -> FlashgramLicense? {
++        let accountId = context.account.peerId.toInt64()
++        guard let license = self.licenses[accountId], license.isValid(at: Int64(context.account.network.globalTime), accountId: accountId, device: flashgramDeviceMark) else {
++            return nil
++        }
++        return license
++    }
++
++    /// nil takes the access away.
++    func set(_ text: String?, accountId: Int64) {
++        var texts = UserDefaults.standard.dictionary(forKey: self.key) as? [String: String] ?? [:]
++        let license = text.flatMap { FlashgramLicense($0, isSigned: flashgramIsSigned) }
++        texts["\(accountId)"] = license == nil ? nil : text
++        self.licenses[accountId] = license
++        UserDefaults.standard.set(texts, forKey: self.key)
++    }
++}
++
++enum FlashgramAccessAction {
++    case status
++    case trial
++    case offer
++    case code(String)
++    case move
++
++    fileprivate var query: String {
++        switch self {
++        case .status:
++            return "s \(flashgramDeviceMark)"
++        case .trial:
++            return "t \(flashgramDeviceMark)"
++        case .offer:
++            return "h \(flashgramDeviceMark)"
++        case let .code(code):
++            return "c \(flashgramDeviceMark) \(code)"
++        case .move:
++            return "m \(flashgramDeviceMark)"
++        }
++    }
++}
++
++private func flashgramAccessBotPeer(context: AccountContext) -> Signal<EnginePeer?, NoError> {
++    return context.engine.peers.resolvePeerByName(name: flashgramAccessBot, referrer: nil)
++    |> mapToSignal { result -> Signal<EnginePeer?, NoError> in
++        switch result {
++        case .progress:
++            return .complete()
++        case let .result(peer):
++            return .single(peer)
++        }
++    }
++    |> take(1)
++}
++
++/// nil when there is no answer. A licence in the answer is saved, a refusal takes the saved one away.
++private func flashgramAskForAccess(context: AccountContext, action: FlashgramAccessAction) -> Signal<FlashgramAccessReply?, NoError> {
++    let accountPeerId = context.account.peerId
++    let accountId = accountPeerId.toInt64()
++    let answer = flashgramAccessBotPeer(context: context)
++    |> mapToSignal { peer -> Signal<FlashgramAccessReply?, NoError> in
++        guard let peer else {
++            return .single(nil)
++        }
++        return context.engine.messages.requestChatContextResults(botId: peer.id, peerId: accountPeerId, query: action.query, offset: "")
++        |> map { result -> FlashgramAccessReply? in
++            guard let message = result?.results.results.first?.message, case let .text(text, _, _, _, _, _) = message else {
++                return nil
++            }
++            return FlashgramAccessReply(text)
++        }
++        |> `catch` { _ -> Signal<FlashgramAccessReply?, NoError> in
++            return .single(nil)
++        }
++    }
++    return answer
++    |> take(1)
++    |> timeout(20.0, queue: Queue.mainQueue(), alternate: .single(nil))
++    |> deliverOnMainQueue
++    |> beforeNext { reply in
++        if let reply {
++            FlashgramLicenses.shared.set(reply.r == "ok" ? reply.license : nil, accountId: accountId)
++        }
++    }
++}
++
++/// The rows of the Flashgram menu.
++func flashgramAccessRows(context: AccountContext, host: FlashgramMenuHost, rows: FlashgramMenuRows) {
++    guard flashgramRequiresAccess else {
++        return
++    }
++    rows.header("Доступ")
++    if let license = FlashgramLicenses.shared.license(context) {
++        rows.text("accessState", "\(license.title): \(license.subtitle).")
++    } else {
++        rows.text("accessState", "Открыт с другого аккаунта на этом устройстве.")
++    }
++    rows.button("accessCode", "Активировать код", { [weak host] in
++        host?.edit("Код", "Срок нового кода прибавится к тому, что осталось.", value: "", placeholder: "XXXX-XXXX-XXXX", limit: 20, apply: { text in
++            let code = flashgramCleanAccessCode(text)
++            guard code.count == flashgramAccessCodeLength else {
++                return "В коде 12 букв и цифр."
++            }
++            host?.run(flashgramAskForAccess(context: context, action: .code(code)), next: { reply in
++                host?.refresh()
++                if let reply {
++                    host?.message(reply.errorText ?? (reply.r == "ok" ? "Код активирован." : reply.title))
++                } else {
++                    host?.message("Нет ответа от бота. Проверь интернет и попробуй ещё раз.")
++                }
++            })
++            return nil
++        })
++    })
++}
++
++/// Covers the app while none of the accounts on this device has access. One for every opened account.
++public final class FlashgramAccessGuard {
++    private let context: AccountContext
++    private let window: Window1
++    private weak var navigationController: NavigationController?
++
++    private var accounts: [(id: AccountRecordId, context: AccountContext)] = []
++    private var accountsDisposable: Disposable?
++    private let requestDisposable = MetaDisposable()
++    private let chatDisposable = MetaDisposable()
++    private var timer: SwiftSignalKit.Timer?
++
++    private var controller: FlashgramAccessController?
++    private var presentedAt: Double = 0.0
++    private var isAsking = false
++    private var nextCheck: Double = 0.0
++    /// While the bot's chat is opened from the cover.
++    private var isInChat = false
++    private var chatOpeningEnd: Double = 0.0
++
++    public init(context: AccountContext, window: Window1, navigationController: NavigationController) {
++        self.context = context
++        self.window = window
++        self.navigationController = navigationController
++        guard flashgramRequiresAccess else {
++            return
++        }
++        self.accountsDisposable = (context.sharedContext.activeAccountContexts
++        |> deliverOnMainQueue).start(next: { [weak self] value in
++            self?.accounts = value.accounts.map { (id: $0.0, context: $0.1) }
++        })
++        let timer = SwiftSignalKit.Timer(timeout: 0.15, repeat: true, completion: { [weak self] in
++            self?.update()
++        }, queue: Queue.mainQueue())
++        self.timer = timer
++        timer.start()
++    }
++
++    deinit {
++        self.accountsDisposable?.dispose()
++        self.requestDisposable.dispose()
++        self.chatDisposable.dispose()
++        self.timer?.invalidate()
++        if let controller = self.controller {
++            Queue.mainQueue().async {
++                controller.dismiss()
++            }
++        }
++    }
++
++    private func update() {
++        guard let navigationController = self.navigationController, self.window.viewController === navigationController else {
++            self.hide()
++            return
++        }
++        let time = CACurrentMediaTime()
++        let contexts = self.accounts.isEmpty ? [self.context] : self.accounts.map { $0.context }
++        if let (licensed, license) = contexts.lazy.compactMap({ context in FlashgramLicenses.shared.license(context).flatMap { (context, $0) } }).first {
++            self.hide()
++            self.isInChat = false
++            if time >= self.nextCheck && !self.isAsking && license.needsRefresh(at: Int64(licensed.account.network.globalTime)) {
++                self.ask(licensed, .status, isSilent: true)
++            }
++            return
++        }
++        if self.isInChat {
++            let isChatOnTop = (navigationController.topViewController as? ChatController)?.chatLocation.peerId == self.botPeerId && self.botPeerId != nil
++            if isChatOnTop {
++                self.chatOpeningEnd = 0.0
++            }
++            if isChatOnTop || time < self.chatOpeningEnd {
++                self.hide()
++                return
++            }
++            self.isInChat = false
++            self.nextCheck = 0.0
++        }
++        self.show(navigationController: navigationController)
++        if time >= self.nextCheck && !self.isAsking {
++            self.ask(self.context, .status, isSilent: self.controller?.hasReply == true)
++        }
++    }
++
++    private var botPeerId: EnginePeer.Id?
++
++    private func show(navigationController: NavigationController) {
++        if let controller = self.controller {
++            // Something else could have removed it.
++            if CACurrentMediaTime() < self.presentedAt + 2.0 || (controller.isViewLoaded && controller.view.superview != nil) {
++                return
++            }
++            controller.dismiss()
++        }
++        navigationController.view.endEditing(true)
++        let controller = FlashgramAccessController(presentationData: self.context.sharedContext.currentPresentationData.with { $0 })
++        controller.accounts = self.accounts.filter { $0.context !== self.context }.count
++        controller.perform = { [weak self] action in
++            guard let self else {
++                return
++            }
++            self.ask(self.context, action, isSilent: false)
++        }
++        controller.openChat = { [weak self] in
++            self?.openChat()
++        }
++        controller.switchAccount = { [weak self] in
++            guard let self else {
++                return
++            }
++            // The next account on this device; with no other one, a new login.
++            let ids = self.accounts.map { $0.id }
++            if ids.count > 1, let index = self.accounts.firstIndex(where: { $0.context === self.context }) {
++                self.context.sharedContext.switchToAccount(id: ids[(index + 1) % ids.count], fromSettingsController: nil, withChatListController: nil)
++            } else {
++                self.context.sharedContext.beginNewAuth(testingEnvironment: false)
++            }
++        }
++        self.controller = controller
++        self.presentedAt = CACurrentMediaTime()
++        self.nextCheck = 0.0
++        self.window.present(controller, on: .passcode)
++    }
++
++    private func hide() {
++        if let controller = self.controller {
++            self.controller = nil
++            controller.dismiss()
++        }
++    }
++
++    private func ask(_ context: AccountContext, _ action: FlashgramAccessAction, isSilent: Bool) {
++        self.isAsking = true
++        if !isSilent {
++            self.controller?.setLoading(true)
++        }
++        self.requestDisposable.set(flashgramAskForAccess(context: context, action: action).start(next: { [weak self] reply in
++            guard let self else {
++                return
++            }
++            self.isAsking = false
++            // The cover waits for the owner's answer; an open app only looks whether the access is still there.
++            self.nextCheck = CACurrentMediaTime() + (self.controller == nil ? 300.0 : 20.0)
++            if !isSilent {
++                self.controller?.setLoading(false)
++            }
++            if reply != nil || !isSilent {
++                self.controller?.setReply(reply, isSilent: isSilent)
++            }
++            self.update()
++        }))
++    }
++
++    private func openChat() {
++        guard let navigationController = self.navigationController else {
++            return
++        }
++        self.controller?.setLoading(true)
++        self.chatDisposable.set((flashgramAccessBotPeer(context: self.context)
++        |> timeout(20.0, queue: Queue.mainQueue(), alternate: .single(nil))
++        |> deliverOnMainQueue).start(next: { [weak self, weak navigationController] peer in
++            guard let self, let navigationController else {
++                return
++            }
++            self.controller?.setLoading(false)
++            guard let peer else {
++                self.controller?.setReply(nil, isSilent: false)
++                return
++            }
++            self.botPeerId = peer.id
++            self.isInChat = true
++            self.chatOpeningEnd = CACurrentMediaTime() + 3.0
++            self.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, context: self.context, chatLocation: .peer(peer)))
++        }))
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/FlashgramActivationScreen.swift b/submodules/ChatListUI/Sources/FlashgramActivationScreen.swift
+new file mode 100644
+index 00000000..4187d341
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/FlashgramActivationScreen.swift
+@@ -0,0 +1,346 @@
++import Foundation
++import UIKit
++import Display
++import AppBundle
++import TelegramCore
++import TelegramPresentationData
++
++// Flashgram: the screen over the app where a code is entered. It looks like Telegram's own login.
++
++final class FlashgramAccessController: ViewController {
++    private let presentationData: PresentationData
++    private var content: FlashgramAccessView?
++
++    /// The number of other accounts on this device.
++    var accounts: Int = 0
++    var perform: ((FlashgramAccessAction) -> Void)?
++    var openChat: (() -> Void)?
++    var switchAccount: (() -> Void)?
++
++    private(set) var hasReply = false
++
++    init(presentationData: PresentationData) {
++        self.presentationData = presentationData
++        super.init(navigationBarPresentationData: nil)
++        self.statusBar.statusBarStyle = presentationData.theme.rootController.statusBarStyle.style
++        self.supportedOrientations = ViewControllerSupportedOrientations(regularSize: .all, compactSize: .portrait)
++    }
++
++    required init(coder aDecoder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    override func displayNodeDidLoad() {
++        super.displayNodeDidLoad()
++
++        self.displayNode.backgroundColor = self.presentationData.theme.list.plainBackgroundColor
++        let content = FlashgramAccessView(theme: self.presentationData.theme, hasOtherAccounts: self.accounts != 0)
++        content.perform = { [weak self] action in
++            self?.perform?(action)
++        }
++        content.openChat = { [weak self] in
++            self?.openChat?()
++        }
++        content.switchAccount = { [weak self] in
++            self?.switchAccount?()
++        }
++        self.content = content
++        self.displayNode.view.addSubview(content)
++    }
++
++    override func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
++        super.containerLayoutUpdated(layout, transition: transition)
++
++        guard let content = self.content else {
++            return
++        }
++        transition.updateFrame(view: content, frame: CGRect(origin: CGPoint(), size: layout.size))
++        content.updateInsets(top: layout.statusBarHeight ?? 20.0, bottom: max(layout.inputHeight ?? 0.0, layout.intrinsicInsets.bottom), side: max(layout.safeInsets.left, layout.safeInsets.right))
++    }
++
++    func setLoading(_ value: Bool) {
++        self.content?.setLoading(value)
++    }
++
++    /// nil when the bot did not answer.
++    func setReply(_ reply: FlashgramAccessReply?, isSilent: Bool) {
++        if reply != nil {
++            self.hasReply = true
++        }
++        self.content?.setReply(reply, isSilent: isSilent)
++    }
++}
++
++private final class FlashgramAccessView: UIView, UITextFieldDelegate {
++    private let theme: PresentationTheme
++    private let hasOtherAccounts: Bool
++
++    private let scrollView = UIScrollView()
++    private let iconView = UIImageView()
++    private let titleLabel = UILabel()
++    private let textLabel = UILabel()
++    private let fieldBackground = UIView()
++    private let field = UITextField()
++    private let errorLabel = UILabel()
++    private let codeButton = UIButton(type: .system)
++    private let freeButton = UIButton(type: .system)
++    private let buyButton = UIButton(type: .system)
++    private let accountButton = UIButton(type: .system)
++    private let indicator: UIActivityIndicatorView
++
++    var perform: ((FlashgramAccessAction) -> Void)?
++    var openChat: (() -> Void)?
++    var switchAccount: (() -> Void)?
++
++    private var reply: FlashgramAccessReply?
++    private var isLoading = false
++    private var insets = UIEdgeInsets()
++
++    init(theme: PresentationTheme, hasOtherAccounts: Bool) {
++        self.theme = theme
++        self.hasOtherAccounts = hasOtherAccounts
++        self.indicator = UIActivityIndicatorView(style: .medium)
++
++        super.init(frame: CGRect())
++
++        self.backgroundColor = theme.list.plainBackgroundColor
++        self.scrollView.alwaysBounceVertical = true
++        self.scrollView.keyboardDismissMode = .interactive
++        self.scrollView.contentInsetAdjustmentBehavior = .never
++        self.addSubview(self.scrollView)
++
++        self.iconView.image = UIImage(named: "FlashOrange", in: getAppBundle(), compatibleWith: nil)
++        self.iconView.layer.cornerRadius = 26.0
++        self.iconView.layer.masksToBounds = true
++
++        self.titleLabel.font = Font.bold(28.0)
++        self.titleLabel.textColor = theme.list.itemPrimaryTextColor
++        self.textLabel.font = Font.regular(16.0)
++        self.textLabel.textColor = theme.list.itemSecondaryTextColor
++        self.errorLabel.font = Font.regular(14.0)
++        self.errorLabel.textColor = theme.list.itemDestructiveColor
++        for label in [self.titleLabel, self.textLabel, self.errorLabel] {
++            label.numberOfLines = 0
++            label.textAlignment = .center
++        }
++
++        self.fieldBackground.backgroundColor = theme.list.itemInputField.backgroundColor
++        self.fieldBackground.layer.cornerRadius = 14.0
++        self.field.font = Font.monospace(22.0)
++        self.field.textColor = theme.list.itemPrimaryTextColor
++        self.field.tintColor = theme.list.itemAccentColor
++        self.field.textAlignment = .center
++        self.field.autocapitalizationType = .allCharacters
++        self.field.autocorrectionType = .no
++        self.field.spellCheckingType = .no
++        self.field.keyboardType = .asciiCapable
++        self.field.keyboardAppearance = theme.rootController.keyboardColor.keyboardAppearance
++        self.field.returnKeyType = .done
++        self.field.attributedPlaceholder = NSAttributedString(string: "XXXX-XXXX-XXXX", attributes: [.font: Font.monospace(22.0), .foregroundColor: theme.list.itemPlaceholderTextColor])
++        self.field.accessibilityLabel = "Код"
++        self.field.delegate = self
++        self.field.addTarget(self, action: #selector(self.codeChanged), for: .editingChanged)
++
++        self.codeButton.setTitle("Активировать", for: [])
++        self.codeButton.backgroundColor = theme.list.itemCheckColors.fillColor
++        self.codeButton.setTitleColor(theme.list.itemCheckColors.foregroundColor, for: [])
++        self.codeButton.titleLabel?.font = Font.semibold(17.0)
++        self.codeButton.layer.cornerRadius = 25.0
++        self.freeButton.backgroundColor = theme.list.itemAccentColor.withAlphaComponent(0.12)
++        self.freeButton.setTitleColor(theme.list.itemAccentColor, for: [])
++        self.freeButton.titleLabel?.font = Font.semibold(17.0)
++        self.freeButton.layer.cornerRadius = 25.0
++        self.buyButton.setTitle("Купить у владельца", for: [])
++        self.buyButton.setTitleColor(theme.list.itemAccentColor, for: [])
++        self.buyButton.titleLabel?.font = Font.regular(17.0)
++        self.accountButton.setTitle(hasOtherAccounts ? "Сменить аккаунт" : "Войти в другой аккаунт", for: [])
++        self.accountButton.setTitleColor(theme.list.itemSecondaryTextColor, for: [])
++        self.accountButton.titleLabel?.font = Font.regular(15.0)
++        self.codeButton.addTarget(self, action: #selector(self.codePressed), for: .touchUpInside)
++        self.freeButton.addTarget(self, action: #selector(self.freePressed), for: .touchUpInside)
++        self.buyButton.addTarget(self, action: #selector(self.buyPressed), for: .touchUpInside)
++        self.accountButton.addTarget(self, action: #selector(self.accountPressed), for: .touchUpInside)
++        self.indicator.color = theme.list.itemSecondaryTextColor
++
++        self.fieldBackground.addSubview(self.field)
++        for view in [self.iconView, self.titleLabel, self.textLabel, self.fieldBackground, self.errorLabel, self.codeButton, self.freeButton, self.buyButton, self.accountButton, self.indicator] as [UIView] {
++            self.scrollView.addSubview(view)
++        }
++        self.titleLabel.text = "Flashgram"
++        self.textLabel.text = "Проверяем доступ…"
++        self.updateState()
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    private var code: String {
++        return flashgramCleanAccessCode(self.field.text ?? "")
++    }
++
++    /// Nothing can be chosen before the first answer; without an answer the button asks again.
++    private var hasNoAnswer = false
++
++    func setLoading(_ value: Bool) {
++        self.isLoading = value
++        self.updateState()
++    }
++
++    func setReply(_ reply: FlashgramAccessReply?, isSilent: Bool) {
++        if let reply {
++            self.hasNoAnswer = false
++            self.reply = reply
++            self.titleLabel.text = reply.title
++            self.textLabel.text = reply.text
++            if !isSilent {
++                self.errorLabel.text = reply.errorText
++            }
++        } else if !isSilent {
++            self.hasNoAnswer = self.reply == nil
++            self.errorLabel.text = "Нет ответа. Проверьте интернет и попробуйте ещё раз."
++            if self.hasNoAnswer {
++                self.textLabel.text = "Не получилось проверить доступ."
++            }
++        }
++        self.updateState()
++    }
++
++    private func updateState() {
++        let hasCode = self.reply.map { $0.r == "none" || $0.r == "expired" } ?? false
++        self.fieldBackground.isHidden = !hasCode
++        if hasCode {
++            self.codeButton.setTitle("Активировать", for: [])
++        } else if self.reply?.r == "devices" {
++            self.codeButton.setTitle("Перенести сюда", for: [])
++        } else {
++            self.codeButton.setTitle("Попробовать ещё раз", for: [])
++        }
++        self.codeButton.isHidden = !hasCode && self.reply?.r != "devices" && !self.hasNoAnswer
++        let codeEnabled = !self.isLoading && (!hasCode || self.code.count == flashgramAccessCodeLength)
++        self.codeButton.isEnabled = codeEnabled
++        self.codeButton.alpha = codeEnabled ? 1.0 : 0.5
++
++        let offer = self.reply?.offer ?? 0
++        let trial = self.reply?.trial ?? 0
++        self.freeButton.isHidden = !hasCode || (offer == 0 && trial == 0) || (offer == 0 && self.reply?.review == true)
++        self.freeButton.setTitle(offer != 0 ? "Забрать подарок: \(flashgramDaysText(offer))" : "Попробовать бесплатно: \(flashgramDaysText(trial))", for: [])
++        self.freeButton.isEnabled = !self.isLoading
++        self.freeButton.alpha = self.isLoading ? 0.5 : 1.0
++        self.buyButton.isHidden = self.reply == nil
++        self.buyButton.setTitle(hasCode ? "Купить у владельца" : "Написать владельцу", for: [])
++        self.buyButton.isEnabled = !self.isLoading
++        self.accountButton.isEnabled = !self.isLoading
++        if self.isLoading || (self.reply == nil && !self.hasNoAnswer) {
++            self.indicator.startAnimating()
++        } else {
++            self.indicator.stopAnimating()
++        }
++        self.layoutContent()
++    }
++
++    func updateInsets(top: CGFloat, bottom: CGFloat, side: CGFloat) {
++        let insets = UIEdgeInsets(top: top, left: side, bottom: bottom, right: side)
++        let keyboardAppeared = bottom > self.insets.bottom
++        self.insets = insets
++        self.layoutContent()
++        if keyboardAppeared && self.field.isFirstResponder {
++            self.scrollView.scrollRectToVisible(self.codeButton.frame.insetBy(dx: 0.0, dy: -12.0), animated: true)
++        }
++    }
++
++    private func layoutContent() {
++        let size = self.bounds.size
++        guard size.width > 0.0 else {
++            return
++        }
++        self.scrollView.frame = self.bounds
++        let width = min(360.0, size.width - self.insets.left - self.insets.right - 48.0)
++        let x = (size.width - width) / 2.0
++
++        var views: [(view: UIView, height: CGFloat, spacing: CGFloat)] = [(self.iconView, 112.0, 0.0)]
++        for (label, spacing) in [(self.titleLabel, 22.0), (self.textLabel, 10.0)] as [(UILabel, CGFloat)] {
++            views.append((label, ceil(label.sizeThatFits(CGSize(width: width, height: 1000.0)).height), spacing))
++        }
++        views.append((self.fieldBackground, 54.0, 26.0))
++        views.append((self.errorLabel, (self.errorLabel.text ?? "").isEmpty ? 0.0 : ceil(self.errorLabel.sizeThatFits(CGSize(width: width, height: 1000.0)).height), (self.errorLabel.text ?? "").isEmpty ? 0.0 : 10.0))
++        views.append((self.codeButton, 50.0, 16.0))
++        views.append((self.freeButton, 50.0, 10.0))
++        views.append((self.buyButton, 44.0, 8.0))
++        views.append((self.accountButton, 40.0, 0.0))
++        views.append((self.indicator, 24.0, 8.0))
++        // The place of the indicator stays, so nothing jumps while it turns.
++        let shown = views.filter { !$0.view.isHidden || $0.view === self.indicator }
++        let contentHeight = shown.reduce(0.0, { $0 + $1.height + $1.spacing })
++        let areaHeight = size.height - self.insets.top - self.insets.bottom
++        var y = self.insets.top + max(24.0, floor((areaHeight - contentHeight) * 0.4))
++        for item in shown {
++            y += item.spacing
++            if item.view === self.iconView {
++                item.view.frame = CGRect(x: floor((size.width - item.height) / 2.0), y: y, width: item.height, height: item.height)
++            } else {
++                item.view.frame = CGRect(x: x, y: y, width: width, height: item.height)
++            }
++            y += item.height
++        }
++        self.field.frame = self.fieldBackground.bounds.insetBy(dx: 12.0, dy: 0.0)
++        self.scrollView.contentSize = CGSize(width: size.width, height: max(size.height, y + 24.0 + self.insets.bottom))
++    }
++
++    @objc private func codeChanged() {
++        self.field.text = flashgramAccessCodeText(self.code)
++        self.errorLabel.text = nil
++        self.updateState()
++    }
++
++    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
++        self.codePressed()
++        return false
++    }
++
++    @objc private func codePressed() {
++        guard self.codeButton.isEnabled, !self.codeButton.isHidden else {
++            return
++        }
++        self.endEditing(true)
++        self.errorLabel.text = nil
++        switch self.reply?.r {
++        case "none", "expired":
++            self.perform?(.code(self.code))
++        case "devices":
++            self.perform?(.move)
++        default:
++            self.perform?(.status)
++        }
++    }
++
++    @objc private func freePressed() {
++        self.endEditing(true)
++        self.errorLabel.text = nil
++        self.perform?((self.reply?.offer ?? 0) != 0 ? .offer : .trial)
++    }
++
++    @objc private func buyPressed() {
++        self.endEditing(true)
++        self.errorLabel.text = nil
++        self.openChat?()
++    }
++
++    @objc private func accountPressed() {
++        self.endEditing(true)
++        self.switchAccount?()
++    }
++}
++
++/// "1 день", "3 дня", "7 дней".
++private func flashgramDaysText(_ days: Int) -> String {
++    let tens = days % 100
++    switch days % 10 {
++    case 1 where tens != 11:
++        return "\(days) день"
++    case 2 ... 4 where tens < 12 || tens > 14:
++        return "\(days) дня"
++    default:
++        return "\(days) дней"
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+index f0ab15bb..3306bf4b 100644
+--- a/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
++++ b/submodules/ChatListUI/Sources/FlashgramSettingsController.swift
+@@ -34,6 +34,8 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
+             })
+         }
+ 
++        flashgramAccessRows(context: context, host: host, rows: rows)
++
+         rows.header("Внешний вид")
+         settingToggle(FlashgramSettings.showSecondsKey, "Секунды во времени сообщений")
+         settingToggle(FlashgramSettings.hideStoriesKey, "Скрыть истории над чатами")
+diff --git a/submodules/TelegramCore/Sources/Flashgram/FlashgramLicense.swift b/submodules/TelegramCore/Sources/Flashgram/FlashgramLicense.swift
+new file mode 100644
+index 00000000..4cbdb1e1
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Flashgram/FlashgramLicense.swift
+@@ -0,0 +1,151 @@
++import Foundation
++
++// Flashgram: the access to the app. The owner's bot signs who may use it and until when; the app only reads that.
++
++/// Signed by the bot: "FG1.<account>.<kind>.<until>.<issued>.<device>.<signature>".
++public struct FlashgramLicense: Equatable {
++    /// How long the app works without an answer from the bot.
++    public static let offlineTime: Int64 = 14 * 24 * 60 * 60
++    private static let refreshTime: Int64 = 6 * 60 * 60
++
++    public let accountId: Int64
++    public let kind: String
++    /// 0 is forever.
++    public let until: Int64
++    public let issued: Int64
++    public let device: String
++
++    /// nil for a text that the bot did not sign.
++    public init?(_ text: String, isSigned: (_ text: Data, _ signature: Data) -> Bool) {
++        let parts = text.components(separatedBy: ".")
++        guard parts.count == 7, parts[0] == "FG1", let accountId = Int64(parts[1]), let until = Int64(parts[3]), let issued = Int64(parts[4]), until >= 0, issued > 0 else {
++            return nil
++        }
++        var encoded = parts[6].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
++        while encoded.count % 4 != 0 {
++            encoded += "="
++        }
++        guard let signature = Data(base64Encoded: encoded), isSigned(Data(parts[0 ..< 6].joined(separator: ".").utf8), signature) else {
++            return nil
++        }
++        self.accountId = accountId
++        self.kind = parts[2]
++        self.until = until
++        self.issued = issued
++        self.device = parts[5]
++    }
++
++    /// A clock set back does not help: the time is never earlier than the signature.
++    public func isValid(at time: Int64, accountId: Int64, device: String) -> Bool {
++        let time = max(time, self.issued)
++        return self.accountId == accountId && self.device == device && (self.until == 0 || time < self.until) && time < self.issued + FlashgramLicense.offlineTime
++    }
++
++    public func needsRefresh(at time: Int64) -> Bool {
++        return time >= self.issued + FlashgramLicense.refreshTime
++    }
++
++    public var title: String {
++        switch self.kind {
++        case "trial":
++            return "Пробный период"
++        case "offer":
++            return "Подарок"
++        case "owner":
++            return "Доступ владельца"
++        default:
++            return "Подписка"
++        }
++    }
++
++    public var subtitle: String {
++        guard self.until != 0 else {
++            return "навсегда"
++        }
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "ru_RU")
++        formatter.dateFormat = "d MMMM yyyy, HH:mm"
++        return "до \(formatter.string(from: Date(timeIntervalSince1970: TimeInterval(self.until))))"
++    }
++}
++
++/// What the bot answers.
++public struct FlashgramAccessReply: Decodable, Equatable {
++    public let r: String
++    public let license: String?
++    public let trial: Int?
++    public let offer: Int?
++    public let review: Bool?
++    public let error: String?
++
++    public init?(_ text: String) {
++        guard let reply = try? JSONDecoder().decode(FlashgramAccessReply.self, from: Data(text.utf8)) else {
++            return nil
++        }
++        self = reply
++    }
++
++    public var title: String {
++        switch self.r {
++        case "expired":
++            return "Доступ закончился"
++        case "blocked":
++            return "Доступ закрыт"
++        case "devices", "moves":
++            return "Слишком много устройств"
++        default:
++            return "Активируйте код"
++        }
++    }
++
++    public var text: String {
++        switch self.r {
++        case "expired":
++            return "Введите новый код, чтобы продолжить. Ваши чаты на месте."
++        case "blocked":
++            return "Владелец закрыл доступ этому аккаунту. Напишите ему, если это ошибка."
++        case "devices":
++            return "Доступ уже работает на двух устройствах. Его можно перенести сюда, тогда самое старое отключится."
++        case "moves":
++            return "В этом месяце доступ переносили слишком часто. Напишите владельцу."
++        default:
++            return self.review == true ? "Заявка на пробный период отправлена владельцу. Экран откроется сам, когда он ответит." : "Введите код, который вы получили у владельца Flashgram."
++        }
++    }
++
++    public var errorText: String? {
++        switch self.error {
++        case "code":
++            return "Такого кода нет. Проверьте, нет ли опечатки."
++        case "used":
++            return "Этот код уже использован или отозван."
++        case "wait":
++            return "Слишком много попыток. Попробуйте через час."
++        case "trial":
++            return "Пробный период уже был на этом аккаунте или устройстве."
++        case "offer":
++            return "Подарок уже получен или закончился."
++        default:
++            return nil
++        }
++    }
++}
++
++public let flashgramAccessCodeLength: Int = 12
++
++/// The letters and digits of a code; anything else in the text is skipped.
++public func flashgramCleanAccessCode(_ text: String) -> String {
++    return String(text.uppercased().filter { "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains($0) }.prefix(flashgramAccessCodeLength))
++}
++
++/// "ABCDEFGHJKMN" as "ABCD-EFGH-JKMN".
++public func flashgramAccessCodeText(_ code: String) -> String {
++    var result = ""
++    for (index, character) in code.enumerated() {
++        if index != 0 && index % 4 == 0 {
++            result += "-"
++        }
++        result.append(character)
++    }
++    return result
++}
+diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
+index 36e9aaa0..302fcaad 100644
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -106,6 +106,8 @@ final class AuthorizedApplicationContext {
+     let context: AccountContextImpl
+     
+     let rootController: TelegramRootController
++    // Flashgram: covers the app until the account has access.
++    private var flashgramAccessGuard: FlashgramAccessGuard?
+     let notificationController: NotificationContainerController
+     
+     private let scheduledCallPeerDisposable = MetaDisposable()
+@@ -187,6 +189,7 @@ final class AuthorizedApplicationContext {
+             }
+             self.sharedApplicationContext.minimizedContainer[self.context.account.id] = minimizedContainer
+         }
++        self.flashgramAccessGuard = FlashgramAccessGuard(context: context, window: mainWindow, navigationController: self.rootController)
+         
+         self.rootController.globalOverlayControllersUpdated = { [weak self] in
+             guard let strongSelf = self else {
