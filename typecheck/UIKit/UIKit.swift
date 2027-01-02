@@ -1,6 +1,6 @@
 import Foundation
 public func CACurrentMediaTime() -> Double { return 0 }
-public struct Selector {}
+public struct Selector { public init() {} }
 public struct UIEdgeInsets: Equatable { public var top: CGFloat = 0; public var left: CGFloat = 0; public var bottom: CGFloat = 0; public var right: CGFloat = 0; public init() {}; public init(top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat) {} }
 open class UITraitCollection: NSObject {}
 open class UIResponder: NSObject { public var isFirstResponder: Bool { return false } }
