@@ -197,17 +197,27 @@ jobs:
           chmod +x "$RUNNER_TEMP/bazel"
           "$RUNNER_TEMP/bazel" --version || true
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
-          python3 -u build-system/Make/Make.py \
-            --bazel="$RUNNER_TEMP/bazel" \
-            --overrideBazelVersion \
-            --overrideXcodeVersion \
-            --bazelUserRoot="/private/var/tmp/_bazel_flashgram" \
-            --cacheDir=/Users/Shared/bazel-disk-cache \
-            build \
-            --configurationPath="$RUNNER_TEMP/flashgram-configuration.json" \
-            --codesigningInformationPath=build-system/fake-codesigning \
-            --configuration="$CONFIG" \
-            --buildNumber="$BUILD_NUMBER"
+          # A download that failed (the runner sometimes loses DNS) is tried again; a compile error is not.
+          set -o pipefail
+          for ATTEMPT in 1 2 3; do
+            if python3 -u build-system/Make/Make.py \
+              --bazel="$RUNNER_TEMP/bazel" \
+              --overrideBazelVersion \
+              --overrideXcodeVersion \
+              --bazelUserRoot="/private/var/tmp/_bazel_flashgram" \
+              --cacheDir=/Users/Shared/bazel-disk-cache \
+              build \
+              --configurationPath="$RUNNER_TEMP/flashgram-configuration.json" \
+              --codesigningInformationPath=build-system/fake-codesigning \
+              --configuration="$CONFIG" \
+              --buildNumber="$BUILD_NUMBER" 2>&1 | tee "$RUNNER_TEMP/build-output.log"; then
+              break
+            fi
+            if [ "$ATTEMPT" = 3 ] || ! grep -q "Error downloading" "$RUNNER_TEMP/build-output.log"; then
+              exit 1
+            fi
+            sleep 60
+          done
 
       - name: Clean the compile cache
         id: clean
