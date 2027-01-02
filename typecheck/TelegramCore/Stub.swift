@@ -151,7 +151,8 @@ public extension EnginePeer {
     var profileBackgroundEmojiId: Int64? { return nil }
 }
 extension EnginePeer: Codable { public init(from decoder: Decoder) throws { fatalError() }; public func encode(to encoder: Encoder) throws {} }
-public final class Account { public let peerId: PeerId; public let postbox: Postbox; public init(peerId: PeerId, postbox: Postbox) { self.peerId = peerId; self.postbox = postbox } }
+public final class Network { public var globalTime: TimeInterval { return 0 } }
+public final class Account { public let network = Network(); public let peerId: PeerId; public let postbox: Postbox; public init(peerId: PeerId, postbox: Postbox) { self.peerId = peerId; self.postbox = postbox } }
 public enum BotPaymentInvoiceSource { case slug(String); case starGift(hideName: Bool, includeUpgrade: Bool, peerId: EnginePeer.Id, giftId: Int64, text: String?, entities: [MessageTextEntity]?); case starGiftResale(slug: String, toPeerId: EnginePeer.Id, ton: Bool, hideName: Bool, text: String?, entities: [MessageTextEntity]?); case premiumGift(peerId: EnginePeer.Id, option: CachedPremiumGiftOption, text: String?, entities: [MessageTextEntity]?) }
 public enum SendBotPaymentResult { case done(receiptMessageId: MessageId?, subscriptionPeerId: PeerId?, uniqueStarGift: ProfileGiftsContext.State.StarGift?); case externalVerificationRequired(url: String) }
 public enum SendBotPaymentFormError { case generic; case serverProvided(String) }
@@ -175,7 +176,8 @@ public final class TelegramEngine {
         public func getStarGiftUpgradeAttributes(giftId: Int64) -> Signal<[StarGift.UniqueGift.Attribute]?, NoError> { fatalError() }
     }
     public final class Peers { public func resolvePeerByName(name: String, referrer: String?, ageLimit: Int32 = 2 * 60 * 60 * 24) -> Signal<ResolvePeerResult, NoError> { fatalError() } }
-    public let data: EngineData; public let payments: Payments; public let peers: Peers
+    public final class Messages { public func requestChatContextResults(botId: PeerId, peerId: PeerId, query: String, location: Signal<(Double, Double)?, NoError> = .single(nil), offset: String, incompleteResults: Bool = false, staleCachedResults: Bool = false) -> Signal<RequestChatContextResultsResult?, RequestChatContextResultsError> { fatalError() } }
+    public let messages: Messages; public let data: EngineData; public let payments: Payments; public let peers: Peers
     init() { fatalError() }
 }
 public func testCollectibleInfo(_ subject: TelegramCollectibleItemInfo.Subject) -> TelegramCollectibleItemInfo? { return flashgramCollectibleInfo(subject: subject) }
@@ -183,3 +185,9 @@ public func testCollectibleInfo(_ subject: TelegramCollectibleItemInfo.Subject) 
 public func testListed(_ account: Account, _ slug: String, _ price: CurrencyAmount, _ peerId: PeerId) -> Signal<Never, BuyStarGiftError> { return flashgramBuyListedGift(account: account, slug: slug, price: price, recipientPeerId: peerId, text: nil) }
 public func testMerged(_ real: [Int32], _ local: [Int32]) -> [Int32] { return flashgramMergedHistory(real, with: local, isLocal: { $0 < 0 }, date: { abs($0) }) }
 public func testPremiumDays(_ months: Int32) -> Int32 { return flashgramPremiumDays(months: months) }
+
+public enum RequestChatContextResultsError { case generic }
+public enum ChatContextResultMessage { case text(text: String, entities: Int?, richText: Int?, disableUrlPreview: Bool, previewParameters: Int?, replyMarkup: Int?); case other }
+public final class ChatContextResult { public var message: ChatContextResultMessage { return .other } }
+public final class ChatContextResultCollection { public let results: [ChatContextResult] = [] }
+public struct RequestChatContextResultsResult { public let results: ChatContextResultCollection }

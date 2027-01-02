@@ -34,6 +34,8 @@ public func flashgramSettingsController(context: AccountContext) -> ViewControll
             })
         }
 
+        flashgramAccessRows(context: context, host: host, rows: rows)
+
         rows.header("Внешний вид")
         settingToggle(FlashgramSettings.showSecondsKey, "Секунды во времени сообщений")
         settingToggle(FlashgramSettings.hideStoriesKey, "Скрыть истории над чатами")

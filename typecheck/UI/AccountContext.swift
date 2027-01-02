@@ -16,7 +16,14 @@ public final class PeerInvitationImportersContext {}
 public struct StarsSubscriptionConfiguration { public let tonUsdRate: Double = 1.0; public let usdWithdrawRate: Int64 = 1200; public static func with(appConfiguration: AppConfiguration) -> StarsSubscriptionConfiguration { return StarsSubscriptionConfiguration() } }
 public protocol WalletContextStub: AnyObject { var stateValue: WalletStateStub { get } }
 public struct WalletStateStub { public let walletAddress: String? = nil }
+public struct ChatLocation { public var peerId: EnginePeer.Id? { return nil } }
+public protocol ChatController: ViewController { var chatLocation: ChatLocation { get } }
+public final class NavigateToChatControllerParams { public enum Location { case peer(EnginePeer) }; public init(navigationController: NavigationController, context: AccountContext, chatLocation: Location) {} }
+public struct AccountRecordId: Equatable {}
+public final class UnauthorizedAccount {}
 public protocol SharedAccountContext: AnyObject {
+    var activeAccountContexts: Signal<(primary: AccountContext?, accounts: [(AccountRecordId, AccountContext, Int32)], currentAuth: UnauthorizedAccount?), NoError> { get }
+    func switchToAccount(id: AccountRecordId, fromSettingsController settingsController: ViewController?, withChatListController chatListController: ViewController?); func beginNewAuth(testingEnvironment: Bool); func navigateToChatController(_ params: NavigateToChatControllerParams)
     func makeFlashgramScreen(context: AccountContext, screen: FlashgramScreen) -> ViewController; func makeWalletScreen(context: AccountContext, opensCollectibles: Bool) -> ViewController
     func makeWalletReceiveScreen(context: AccountContext, address: String) -> ViewController
     var currentPresentationData: Atomic<PresentationData> { get }; var presentationData: Signal<PresentationData, NoError> { get }; var applicationBindings: TelegramApplicationBindings { get }
