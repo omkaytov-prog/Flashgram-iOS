@@ -12,7 +12,7 @@ import TelegramPresentationData
 // queries: Telegram itself tells it which account is asking, nothing appears in the chats, and no other server is used.
 
 /// The bot's username; without it the app is open to everybody.
-private let flashgramAccessBot: String = ""
+private let flashgramAccessBot: String = "VisualFlash_bot"
 /// Checks the bot's signatures; the key that makes them is not in the app.
 private let flashgramAccessPublicKey: String = "CdMB/32QtzYe7llwy2r7X8LkvbdX94mV7x+vlnmXHxU="
 
